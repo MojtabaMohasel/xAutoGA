@@ -1,0 +1,255 @@
+{
+    "general": {
+        "BASE_CSV_PATH": "AREM.csv",
+        "RESULTS_DIR": "results",
+        "DATANAME_PREFIX": "har_ga_run",
+        "FS": 20,
+        "TRAIN_SUBJECTS": [
+            "A2",
+            "A4",
+            "A5",
+            "A6",
+            "A8",
+            "A9",
+            "A10",
+            "A11"
+        ],
+        "VALID_SUBJECTS": [
+            "A1",
+            "A12",
+            "A13",
+            "A14",
+            "A15"
+        ],
+        "TEST_SUBJECTS": [
+            "A3",
+            "A7"
+        ]
+    },
+    "data_preprocessing": {
+        "DATA_CACHE_DIR": "data_cache",
+        "WINDOW_SIZE_SECONDS_OPTIONS": [
+            1.0,
+            2.0,
+            3.0,
+            4.0,
+            5.0,
+            10.0
+        ],
+        "OVERLAP_RATIO_OPTIONS": [
+            0.25,
+            0.5,
+            0.75
+        ],
+        "INITIAL_NPERSEG_DIVISOR": 10
+    },
+    "mappings": {
+        "ACTIVATION_MAP": [
+            "relu",
+            "tanh",
+            "sigmoid",
+            "elu",
+            "selu"
+        ],
+        "PADDING_MAP": {
+            "0": "valid",
+            "1": "same"
+        }
+    },
+    "network_structure": {
+        "N_CONV_BLOCKS_1D": 3,
+        "N_CONV_BLOCKS_2D": 3,
+        "N_LSTM_BLOCKS": 3,
+        "N_MLP_BLOCKS": 3,
+        "conv_block_bounds": {
+            "is_active": [
+                0,
+                1
+            ],
+            "filters": [
+                16,
+                128
+            ],
+            "kernel_size": [
+                2,
+                2
+            ],
+            "activation": [
+                0,
+                4
+            ],
+            "padding": [
+                0,
+                1
+            ],
+            "strides": [
+                1,
+                2
+            ],
+            "use_bn": [
+                0,
+                1
+            ],
+            "use_pool": [
+                0,
+                1
+            ],
+            "pool_type": [
+                0,
+                1
+            ]
+        },
+        "post_conv_bounds": {
+            "global_pooling": [
+                0,
+                1
+            ],
+            "use_dropout": [
+                0,
+                1
+            ],
+            "dropout_rate": [
+                0.1,
+                0.5
+            ]
+        },
+        "lstm_block_bounds": {
+            "is_active": [
+                0,
+                1
+            ],
+            "units": [
+                32,
+                256
+            ],
+            "activation": [
+                0,
+                4
+            ],
+            "recurrent_dropout": [
+                0.0,
+                0.5
+            ],
+            "use_bn": [
+                0,
+                1
+            ],
+            "use_dropout": [
+                0,
+                1
+            ],
+            "dropout_rate": [
+                0.1,
+                0.5
+            ]
+        },
+        "mlp_block_bounds": {
+            "is_active": [
+                0,
+                1
+            ],
+            "use_bn": [
+                0,
+                1
+            ],
+            "use_dense": [
+                0,
+                1
+            ],
+            "units": [
+                32,
+                512
+            ],
+            "activation": [
+                0,
+                4
+            ],
+            "use_dropout": [
+                0,
+                1
+            ],
+            "dropout_rate": [
+                0.1,
+                0.5
+            ]
+        },
+        "network_params_bounds": {
+            "l1_reg": [
+                1e-05,
+                0.001
+            ],
+            "learning_rate": [
+                0.0001,
+                0.01
+            ]
+        },
+        "lstm_block_bounds_units": [
+            32,
+            256
+        ],
+        "lstm_block_bounds_activation": [
+            0,
+            4
+        ],
+        "lstm_block_bounds_recurrent_dropout": [
+            0.0,
+            0.5
+        ],
+        "lstm_block_bounds_use_bn": [
+            0,
+            1
+        ],
+        "lstm_block_bounds_use_dropout": [
+            0,
+            1
+        ],
+        "lstm_block_bounds_dropout_rate": [
+            0.1,
+            0.5
+        ]
+    },
+    "ga": {
+        "ACTIVE_STREAMS": {
+            "cnn_1d": true,
+            "cnn_2d": false,
+            "lstm": false
+        },
+        "OPTIMIZATION_METRIC": "f1_macro",
+        "POPULATION_SIZE": 10,
+        "GENERATIONS": 2,
+        "N_TRIALS_PER_EVALUATION": 1,
+        "EPOCHS_PER_TRIAL": 1,
+        "FITNESS_VERBOSE_LEVEL": 1,
+        "MAX_CHILDREN_PER_GENERATION_FACTOR": 1.0,
+        "CROSSOVER_PROBABILITY": 0.8,
+        "MUTATION_PROBABILITY": 0.2,
+        "PATIENCE_EARLY_STOPPING": 5,
+        "BATCH_SIZES_OPTIONS": [
+            2048,
+            4096,
+            5000
+        ],
+        "DEV_RATIO": 0.05
+    },
+    "loss_function": {
+        "GAMMA_OPTIONS": [
+            0.0,
+            0.5,
+            1.0,
+            2.0,
+            5.0
+        ],
+        "CLASS_WEIGHT_MULTIPLIER_OPTIONS": [
+            0.5,
+            1.0,
+            1.5,
+            2.0,
+            5.0,
+            10.0
+        ]
+    },
+    "training": {
+        "TRAINING_TIMEOUT_SECONDS": 600
+    },
+    "derived_ga_params": {}
+}

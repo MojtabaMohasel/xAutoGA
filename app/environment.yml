@@ -1,0 +1,29 @@
+name: xAutoGA
+channels:
+  - conda-forge
+  - nvidia
+  - defaults
+dependencies:
+  - python=3.10
+  # --- GPU Libraries (Conda handles the complex driver linking) ---
+  - cudatoolkit
+  - cudnn
+
+  # --- Core GUI & Math ---
+  - pyqt=6  # You used PyQt6 in your pip list
+  - pandas
+  - scipy
+  - matplotlib
+  - scikit-learn
+  - h5py
+  - watchdog
+  - natsort
+
+  # --- PIP (For things not in Conda or specific versions) ---
+  - pip
+  - pip:
+      # --- Deep Learning ---
+      # This pulls TF 2.18. It will see the Conda CUDA libs above.
+      - tensorflow==2.18.* 
+      # --- Your Specific Logic Packages ---
+      - openai==2.6.1
