@@ -1,40 +1,35 @@
 {
     "general": {
-        "BASE_CSV_PATH": "AREM.csv",
+        "BASE_CSV_PATH": "C:\\Users\\14065\\Desktop\\xAutoGA-main_v2\\configs\\AREM.csv",
         "RESULTS_DIR": "results",
         "DATANAME_PREFIX": "har_ga_run",
-        "FS": 20,
+        "FS": 100,
         "TRAIN_SUBJECTS": [
-            "A2",
-            "A4",
-            "A5",
+            "A1",
             "A6",
+            "A7",
             "A8",
             "A9",
             "A10",
-            "A11"
-        ],
-        "VALID_SUBJECTS": [
-            "A1",
+            "A11",
             "A12",
             "A13",
             "A14",
             "A15"
         ],
+        "VALID_SUBJECTS": [
+            "A2",
+            "A3"
+        ],
         "TEST_SUBJECTS": [
-            "A3",
-            "A7"
+            "A4",
+            "A5"
         ]
     },
     "data_preprocessing": {
         "DATA_CACHE_DIR": "data_cache",
         "WINDOW_SIZE_SECONDS_OPTIONS": [
-            1.0,
-            2.0,
-            3.0,
-            4.0,
-            5.0,
-            10.0
+            1.0
         ],
         "OVERLAP_RATIO_OPTIONS": [
             0.25,
@@ -71,8 +66,8 @@
                 128
             ],
             "kernel_size": [
-                2,
-                2
+                3,
+                6
             ],
             "activation": [
                 0,
@@ -211,25 +206,30 @@
     "ga": {
         "ACTIVE_STREAMS": {
             "cnn_1d": true,
-            "cnn_2d": false,
-            "lstm": false
+            "cnn_2d": true,
+            "lstm": true
         },
         "OPTIMIZATION_METRIC": "f1_macro",
-        "POPULATION_SIZE": 10,
-        "GENERATIONS": 2,
+        "OPTIMIZATION_TARGET_CLASS": null,
+        "MAX_MODEL_SIZE_KB": 512,
+        "POPULATION_SIZE": 50,
+        "GENERATIONS": 50,
         "N_TRIALS_PER_EVALUATION": 1,
-        "EPOCHS_PER_TRIAL": 1,
-        "FITNESS_VERBOSE_LEVEL": 1,
+        "EPOCHS_PER_TRIAL": 25,
+        "FITNESS_VERBOSE_LEVEL": 0,
         "MAX_CHILDREN_PER_GENERATION_FACTOR": 1.0,
         "CROSSOVER_PROBABILITY": 0.8,
         "MUTATION_PROBABILITY": 0.2,
         "PATIENCE_EARLY_STOPPING": 5,
         "BATCH_SIZES_OPTIONS": [
+            128,
+            256,
+            512,
+            1024,
             2048,
-            4096,
-            5000
+            4096
         ],
-        "DEV_RATIO": 0.05
+        "DEV_RATIO": 0.1
     },
     "loss_function": {
         "GAMMA_OPTIONS": [

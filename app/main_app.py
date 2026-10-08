@@ -25,7 +25,27 @@ import argparse
 
 def save_static_data_info(data_handler, config, run_dir):
     """
-    Saves static dataset information to a JSON file at the beginning of a run.
+    Saves static dataset characteristics and class distribution metadata to a persistent JSON file.
+
+    Input:
+        data_handler (DataHandler): Initialized and loaded data handler containing raw and processed dataframes.
+        config (types.SimpleNamespace): Global run configuration.
+        run_dir (str): Directory where run artifacts and logs are persisted.
+
+    Processing:
+        1. Queries data_handler.processed_df for subject-split partitions (Train, Validation, Test).
+        2. Computes sample counts and relative class percentage distributions for each split.
+        3. Identifies sensor feature column names (excluding Subject, Class, and metadata columns).
+        4. Compiles a structured metadata dictionary containing raw sample counts, feature lists,
+           class labels, and split distribution tables.
+        5. Writes the dictionary to results/<run_id>/run_analysis_context.json.
+
+    Output:
+        None: Creates run_analysis_context.json file in run_dir.
+
+    Subsequent Stage:
+        - Used by the GUI AnalysisContextWatcher and LLM synthesizer to provide dataset grounding
+          when interpreting extracted surrogate rules.
     """
     logger = logging.getLogger()
     logger.info("Saving static data context for analysis...")
@@ -64,11 +84,45 @@ def save_static_data_info(data_handler, config, run_dir):
 
 
 def load_config(config_path):
-    """Loads a JSON config file and converts it to a SimpleNamespace."""
+    """
+    Loads a JSON configuration file and converts it into a hierarchical SimpleNamespace.
+
+    Input:
+        config_path (str): Filepath to the JSON configuration file (e.g. 'config.json').
+
+    Processing:
+        1. Reads and deserializes JSON file into nested Python structures.
+        2. Recursively traverses dictionaries to create SimpleNamespace wrappers for dot notation.
+        3. Preserves dictionary keys as integers when all keys are numeric strings.
+
+    Output:
+        types.SimpleNamespace: Hierarchical namespace object representing all settings.
+
+    Subsequent Stage:
+        - Passed throughout main_app.py to initialize DataHandler, ChromosomeHelper, and GeneticAlgorithm.
+    """
     with open(config_path, 'r') as f:
         config_dict = json.load(f)
 
     def dict_to_sns(d):
+        """
+        Recursively converts nested dictionaries into SimpleNamespace objects.
+
+        Input:
+            d (Any): Arbitrary object (dict, list, or scalar value) to transform.
+
+        Processing:
+            - If dict with all integer-string keys, converts keys to int and recurses on values.
+            - If standard dict, converts to SimpleNamespace with recursively transformed attributes.
+            - If list, recursively applies transformation across all elements.
+            - Otherwise returns primitive scalar unchanged.
+
+        Output:
+            Union[SimpleNamespace, dict, list, Any]: Transformed object hierarchy.
+
+        Subsequent Stage:
+            - Enables dot-accessible attribute syntax throughout the configuration object.
+        """
         if isinstance(d, dict):
 
             if d and all(k.isdigit() for k in d.keys()):
@@ -88,8 +142,22 @@ def load_config(config_path):
 
 def build_derived_ga_params(config):
     """
-    Dynamically builds the VARTYPE and VARBOUND lists for a unified chromosome
-    that contains genes for all possible streams.
+    Dynamically builds VARTYPE and VARBOUND lists for a unified chromosome spanning all model streams.
+
+    Input:
+        config (types.SimpleNamespace): Global configuration loaded from config.json.
+
+    Processing:
+        1. Queries network_structure to extract bounds for Conv, Post-Conv, LSTM, and MLP blocks.
+        2. Assigns variable types ('real' for continuous rates/regularizers, 'int' for counts/indices).
+        3. Multiplies block-level search bounds by configured block counts (N_CONV_BLOCKS_1D, etc.).
+        4. Injects VARBOUND and VARTYPE lists for 1D-CNN, 2D-CNN, LSTM, and MLP into config.derived_ga_params.
+
+    Output:
+        types.SimpleNamespace: Configuration object enriched with complete derived search space bounds.
+
+    Subsequent Stage:
+        - Passed to ChromosomeHelper to constrain gene generation, mutation, and crossover.
     """
     logger = logging.getLogger()
     logger.info("Dynamically building unified GA parameters from dictionary config...")
@@ -137,10 +205,35 @@ def build_derived_ga_params(config):
 
 
 def main():
+    """
+    Main orchestration entry point for the xAutoGA Neural Architecture Search pipeline.
 
+    Input:
+        Command-line flags parsed via argparse:
+            - '--config' (str): Path to JSON configuration file (default: 'config.json').
+            - '--resume_dir' (str, optional): Previous run directory to resume from.
+            - '--add_generations' (int, optional): Additional generations to execute when resuming.
+            - '--log_level' (str, optional): Console/file logging verbosity (default: 'INFO').
 
+    Processing:
+        1. Loads and validates JSON configuration; sets up dual file/console logger.
+        2. Dynamically derives genetic algorithm bounds and variable types via build_derived_ga_params().
+        3. Initializes DataHandler, loads raw tabular sensor data, and factorizes class labels.
+        4. Generates and caches multi-stream datasets (.npz) across all window size and overlap permutations.
+        5. Saves static dataset context and class distribution tables via save_static_data_info().
+        6. Initializes ChromosomeHelper and GeneticAlgorithm search engine.
+        7. Executes evolutionary search across generations (evaluation, tournament selection, crossover, mutation).
+        8. Upon search completion, invokes retrain_and_evaluate_best_model() to train the champion architecture
+           on pooled training data and evaluate on unseen test subjects.
 
+    Output:
+        None: Produces saved checkpoint archives, log files, best model .keras weights,
+        test classification metrics, and confusion matrix plots in results/<prefix>_<timestamp>/.
 
+    Subsequent Stage:
+        - Downstream scripts (retrain.py, plot.py, rule.py, and GUI) consume the generated run artifacts
+          for deeper post-hoc evaluation, visualization, and explainable rule discovery.
+    """
     parser = argparse.ArgumentParser(description="Run the HAR NAS Genetic Algorithm.")
     parser.add_argument(
         '--resume_dir',
@@ -201,7 +294,8 @@ def main():
     logger.info(f"Loaded configuration from {args.config}")
     logger.info("--- GA Configuration ---")
     logger.info(f"Population Size: {config.ga.POPULATION_SIZE}, Generations: {config.ga.GENERATIONS}")
-    logger.info(f"Optimization Metric: {config.ga.OPTIMIZATION_METRIC}")
+    target_cls = getattr(config.ga, 'OPTIMIZATION_TARGET_CLASS', 'Macro Average (All Classes)')
+    logger.info(f"Optimization Target -> Metric: {config.ga.OPTIMIZATION_METRIC.upper()} | Class: {target_cls}")
     logger.info(f"Active Streams: CNN-1D={config.ga.ACTIVE_STREAMS.cnn_1d}, CNN-2D={config.ga.ACTIVE_STREAMS.cnn_2d}, LSTM={config.ga.ACTIVE_STREAMS.lstm}")
     logger.info("------------------------")
 

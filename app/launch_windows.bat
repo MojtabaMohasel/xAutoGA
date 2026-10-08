@@ -1,14 +1,17 @@
 @echo off
 setlocal enabledelayedexpansion
 
+:: 0. DEBUG START
+echo [1/3] Script has launched successfully.
+echo [2/3] Folder path: "%~dp0"
+echo [3/3] Searching for Anaconda...
+
 :: 1. Define the Environment Name
-set ENV_NAME=xAutoGA
+set "ENV_NAME=xAutoGA"
 
 :: 2. Search for Conda installation
-echo Searching for Conda...
 set "CONDA_EXE="
 
-:: Check common installation paths
 for %%p in (
     "%ProgramData%\miniconda3\Scripts\conda.exe"
     "%ProgramData%\anaconda3\Scripts\conda.exe"
@@ -17,7 +20,7 @@ for %%p in (
     "%LocalAppData%\miniconda3\Scripts\conda.exe"
     "%LocalAppData%\anaconda3\Scripts\conda.exe"
 ) do (
-    if exist %%p (
+    if exist "%%~p" (
         set "CONDA_EXE=%%~p"
         goto :FOUND_CONDA
     )
@@ -25,49 +28,55 @@ for %%p in (
 
 :FOUND_CONDA
 if "%CONDA_EXE%"=="" (
-    echo [ERROR] Could not find Anaconda or Miniconda.
+    echo [ERROR] Could not find Anaconda. Please ensure it is installed.
     pause
     exit /b
 )
 
-:: 3. Get the path to activate.bat
-:: If conda is in ...\Scripts\conda.exe, activate is in ...\Scripts\activate.bat
 for %%i in ("%CONDA_EXE%") do set "SCRIPTS_DIR=%%~dpi"
 set "ACTIVATE_BAT=%SCRIPTS_DIR%activate.bat"
 
-echo Found Scripts at: %SCRIPTS_DIR%
+:: 3. Check if Environment Exists
+echo Checking for environment: %ENV_NAME%...
+call "%CONDA_EXE%" env list | findstr /C:"%ENV_NAME%" >nul
+if %errorlevel% neq 0 goto :INSTALL_ENV
 
-:: 4. Activate Environment
-echo Activating %ENV_NAME%...
-call "%ACTIVATE_BAT%" %ENV_NAME%
+:ACTIVATE_AND_RUN
+echo [INFO] Activating environment...
+call "%ACTIVATE_BAT%" "%ENV_NAME%"
+goto :LAUNCH_APP
 
-call "%CONDA_EXE%" config --set ssl_verify no >nul 2>&1
-call "%CONDA_EXE%" config --set channel_priority flexible >nul 2>&1
+:INSTALL_ENV
+echo [INFO] Environment '%ENV_NAME%' not found. Starting installation...
+call "%CONDA_EXE%" config --set ssl_verify no
+call "%CONDA_EXE%" create -n "%ENV_NAME%" python=3.10 -y
 
+echo [2/4] Activating for installation...
+call "%ACTIVATE_BAT%" "%ENV_NAME%"
 
-:: 5. Check if activation actually worked (check if python is now the conda one)
-python -c "import sys; exit(0 if '%ENV_NAME%' in sys.prefix else 1)" >nul 2>&1
-if %errorlevel% neq 0 (
-    echo [INFO] Environment '%ENV_NAME%' not found or not active. Creating/Updating...
-    :: Use 'call' with the base conda command to create the env
-    call "%CONDA_EXE%" env create -f environment.yml
+echo [3/4] Installing GUI Engine...
+pip install PyQt6==6.11.0 PyQt6-Qt6==6.11.1 PyQt6-sip==13.11.1
 
-    echo Re-activating...
-    call "%ACTIVATE_BAT%" %ENV_NAME%
-    pip install "numpy==2.2.6" "ruleopt==1.1.4" "ortools==9.11.4210" "rulekit==2.1.24.2" "openai==2.6.1"
-)
+echo [4/4] Installing AI and Support Libraries...
+pip install numpy==1.26.4 pandas==2.3.3 matplotlib==3.10.9 tensorflow==2.21.0
+pip install markdown==3.10.2 rich==15.0.0 scikit-learn==1.7.2 scipy==1.15.3 watchdog==6.0.0 seaborn==0.13.2 openpyxl==3.1.5 natsort==8.4.0 typeguard==4.5.2 openai==2.41.1
 
-:: 6. Fix the Matplotlib Home Directory error
-set MPLCONFIGDIR=%TEMP%\matplotlib_cache
+goto :LAUNCH_APP
+
+:LAUNCH_APP
+echo Launching xAutoGA...
+set "MPLCONFIGDIR=%TEMP%\matplotlib_cache"
 if not exist "%MPLCONFIGDIR%" mkdir "%MPLCONFIGDIR%"
 
-:: 7. Run the App
-echo Launching xAutoGA...
-:: Ensure we use the python inside the environment
+:: MOVE TO THE CURRENT DIRECTORY SAFELY
+cd /d "%~dp0"
+
+:: RUN THE APP
 python gui.py
 
 if %errorlevel% neq 0 (
     echo.
-    echo [ERROR] Application crashed or failed to start.
+    echo [ERROR] Application crashed.
     pause
 )
+exit /b

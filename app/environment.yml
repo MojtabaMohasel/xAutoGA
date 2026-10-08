@@ -27,3 +27,4 @@ dependencies:
       - tensorflow==2.18.* 
       # --- Your Specific Logic Packages ---
       - openai==2.6.1
+      - ruleopt==1.2.1

@@ -18,8 +18,30 @@ import traceback
 
 def update_best_model_info(ga_instance, best_chromosome_parts, config, logger, run_dir):
     """
-    Builds the current best model from a LIVE GA run, evaluates it,
-    and updates the analysis context file. This is the correct implementation for live updates.
+    Builds the current best model from a live GA run, evaluates it, and updates the analysis context file.
+
+    1. Input:
+       - ga_instance (GeneticAlgorithm): Active genetic algorithm execution instance.
+       - best_chromosome_parts (list): 6-part unified chromosome of the current generation champion.
+       - config (SimpleNamespace): Global configuration namespace.
+       - logger (logging.Logger): Active logging instance.
+       - run_dir (str): Working directory path containing run_analysis_context.json.
+
+    2. Processing:
+       - Loads run_analysis_context.json from run_dir.
+       - Loads matching cached .npz dataset for the champion's window size and overlap genes.
+       - Decodes chromosome and builds champion neural network via ModelBuilder.build_model.
+       - Captures textual model summary and human-readable hyperparameter string.
+       - Evaluates model on validation and test partitions via ModelTrainer.evaluate_on_validation_set.
+       - Updates analysis context dictionary with validation/test reports, confusion matrices, summary, and hyperparameters.
+       - Saves best_model_checkpoint.keras to run_dir.
+       - Cleans up memory via tf.keras.backend.clear_session() and gc.collect().
+
+    3. Output:
+       - None (updates run_analysis_context.json and saves best_model_checkpoint.keras).
+
+    4. Subsequent Stage:
+       - Read asynchronously by AnalysisContextWatcher in app/gui.py to update GUI dashboards and rule mining tabs.
     """
     context_filepath = os.path.join(run_dir, "run_analysis_context.json")
     try:
@@ -36,7 +58,7 @@ def update_best_model_info(ga_instance, best_chromosome_parts, config, logger, r
     win_idx, over_idx = data_part[0], data_part[1]
     win_size_s = config.data_preprocessing.WINDOW_SIZE_SECONDS_OPTIONS[win_idx]
     overlap_r = config.data_preprocessing.OVERLAP_RATIO_OPTIONS[over_idx]
-    data_filename = f"data_ws_{win_size_s}s_ol_{overlap_r}.npz"
+    data_filename = f"{config.general.DATANAME_PREFIX}_ws_{win_size_s}s_ol_{overlap_r}.npz"
     data_filepath = os.path.join(config.data_preprocessing.DATA_CACHE_DIR, data_filename)
 
     try:
@@ -79,6 +101,12 @@ def update_best_model_info(ga_instance, best_chromosome_parts, config, logger, r
 
     logger.info("Successfully updated analysis context file.")
 
+    try:
+        model_save_path = os.path.join(run_dir, "best_model_checkpoint.keras")
+        model.save(model_save_path)
+        logger.info(f"Saved best Keras model checkpoint to {model_save_path}")
+    except Exception as e:
+        logger.warning(f"Could not save best model checkpoint file: {e}")
 
     del model, model_builder, trainer
     tf.keras.backend.clear_session()
@@ -91,7 +119,27 @@ def update_best_model_info(ga_instance, best_chromosome_parts, config, logger, r
 
 
 def pretty_print_chromosome(chromosome_parts, config, num_classes):
-    """Converts a chromosome into a human-readable string representation including ALL hyperparameters."""
+    """
+    Converts a multi-part chromosome into a structured, human-readable text representation.
+
+    1. Input:
+       - chromosome_parts (list): 6-part unified chromosome [data_part, hp1d, hp2d, hp_lstm, hp_mlp, batch_idx_part].
+       - config (SimpleNamespace): Global configuration namespace with mappings and parameter choices.
+       - num_classes (int): Number of target classification classes.
+
+    2. Processing:
+       - Decodes data preprocessing parameters (window size, overlap ratio, batch size, loss objective, focal gamma, class weights).
+       - Parses active stream blocks (1D Conv, 2D Conv, LSTM, MLP) using configured gene boundaries and mappings.
+       - Formats block configuration lines detailing active status, filters, kernels, strides, activations, normalization, and pooling.
+       - Formats post-convolutional global pooling / dropout and shared dense head parameters.
+       - Formats L1 regularization and optimizer learning rate.
+
+    3. Output:
+       - str: Formatted multi-line text block describing the entire individual configuration.
+
+    4. Subsequent Stage:
+       - Displayed in terminal logs, saved in run_analysis_context.json, and rendered in GUI Architecture tabs.
+    """
     output = []
     ns = config.network_structure
     active_streams = config.ga.ACTIVE_STREAMS
@@ -232,11 +280,41 @@ def pretty_print_chromosome(chromosome_parts, config, num_classes):
 
 
 class ChromosomeHelper:
+    """
+    Chromosome encoding, mutation, and crossover manager for the Genetic Algorithm.
+
+    Manages the 6-part unified chromosome structure:
+    1. `data_part`: Preprocessing indices (window size, overlap ratio, loss type, focal gamma, class weights).
+    2. `hp1d_part`: 1D-CNN block genes (is_active, filters, kernel_size, activation, padding, strides, use_bn, use_pool, pool_type, global_pooling, dropout).
+    3. `hp2d_part`: 2D-CNN block genes (is_active, filters, kernel_size, activation, padding, strides, use_bn, use_pool, pool_type, global_pooling, dropout).
+    4. `hp_lstm_part`: LSTM block genes (is_active, units, activation, recurrent_dropout, use_bn, use_dropout, dropout_rate).
+    5. `hp_mlp_part`: Shared dense head and optimizer parameters (units, activation, use_bn, use_dropout, l1_reg, learning_rate).
+    6. `batch_idx_part`: Training batch size option index.
+    """
+
     def __init__(self, num_classes, config, logger):
+        """
+        Initializes the ChromosomeHelper chromosome manager.
+
+        1. Input:
+           - num_classes (int): Number of target classification classes.
+           - config (SimpleNamespace): Configuration namespace containing search space bounds.
+           - logger (logging.Logger): Active logging instance.
+
+        2. Processing:
+           - Stores num_classes, config, and logger references.
+           - Caches variable bounds (varbound_*) and variable types (vartype_*) for 1D-CNN, 2D-CNN, LSTM, and MLP parts.
+           - Calculates fixed data gene length (4) and total data chromosome length (4 + num_classes).
+
+        3. Output:
+           - Initialized ChromosomeHelper instance.
+
+        4. Subsequent Stage:
+           - Stored in GeneticAlgorithm to govern population generation, mutation, and crossover.
+        """
         self.num_classes = num_classes
         self.config = config
         self.logger = logger
-
 
         self.varbound_conv1d = config.derived_ga_params.VARBOUND_CONV1D
         self.vartype_conv1d = config.derived_ga_params.VARTYPE_CONV1D
@@ -247,37 +325,160 @@ class ChromosomeHelper:
         self.varbound_mlp_shared = config.derived_ga_params.VARBOUND_MLP_SHARED
         self.vartype_mlp_shared = config.derived_ga_params.VARTYPE_MLP_SHARED
 
-
-
         self.len_data_fixed_part = 4
         self.len_data_chromosome = self.len_data_fixed_part + self.num_classes
 
     def get_class_weights_from_chromosome(self, data_part, cache_dir):
+        """
+        Extracts and maps cost-sensitive class weight multipliers from chromosome genes.
+
+        1. Input:
+           - data_part (list): Preprocessing and loss chromosome slice.
+           - cache_dir (str): Path to data cache directory (retained for backward signature compatibility).
+
+        2. Processing:
+           - Slices class weight genes starting from index self.len_data_fixed_part.
+           - Resolves multiplier values from config.loss_function.CLASS_WEIGHT_MULTIPLIER_OPTIONS.
+           - Converts multipliers into a numpy float array.
+
+        3. Output:
+           - np.ndarray: Array of class weight multipliers of length num_classes.
+
+        4. Subsequent Stage:
+           - Consumed by ModelBuilder._compile_model and ModelTrainer.train_and_evaluate for class balancing.
+        """
         class_weight_genes = data_part[self.len_data_fixed_part:]
         return np.array([self.config.loss_function.CLASS_WEIGHT_MULTIPLIER_OPTIONS[g] for g in class_weight_genes])
 
     def decode_hp1d_part(self, hp1d_part):
+        """
+        Passes through 1D convolutional hyperparameter genes for model generation.
+
+        1. Input:
+           - hp1d_part (list): Encoded 1D-CNN gene parameters.
+
+        2. Processing:
+           - Returns the gene list directly for 1D branch assembly.
+
+        3. Output:
+           - list: Decoded gene parameters for 1D convolutional blocks.
+
+        4. Subsequent Stage:
+           - Fed into ModelBuilder._build_1d_branch.
+        """
         return hp1d_part
 
     def decode_hp2d_part(self, hp2d_part):
+        """
+        Passes through 2D convolutional hyperparameter genes for model generation.
+
+        1. Input:
+           - hp2d_part (list): Encoded 2D-CNN gene parameters.
+
+        2. Processing:
+           - Returns the gene list directly for 2D branch assembly.
+
+        3. Output:
+           - list: Decoded gene parameters for 2D convolutional blocks.
+
+        4. Subsequent Stage:
+           - Fed into ModelBuilder._build_2d_branch.
+        """
         return hp2d_part
 
 
     def generate_conv1d_part(self):
+        """
+        Generates random chromosome genes encoding 1D convolutional blocks.
+
+        1. Input:
+           - None (accesses self.vartype_conv1d and self.varbound_conv1d).
+
+        2. Processing:
+           - Iterates across variable types and bounds, sampling random valid alleles via _generate_gene.
+
+        3. Output:
+           - list: Gene sequence parameterizing 1D convolutional layers and post-conv operations.
+
+        4. Subsequent Stage:
+           - Placed as element 1 of full chromosome during create_full_random_chromosome.
+        """
         return [self._generate_gene(self.vartype_conv1d[i], self.varbound_conv1d[i]) for i in range(len(self.vartype_conv1d))]
 
     def generate_conv2d_part(self):
+        """
+        Generates random chromosome genes encoding 2D convolutional blocks for spectrograms.
+
+        1. Input:
+           - None (accesses self.vartype_conv2d and self.varbound_conv2d).
+
+        2. Processing:
+           - Iterates across variable types and bounds, sampling random valid alleles via _generate_gene.
+
+        3. Output:
+           - list: Gene sequence parameterizing 2D convolutional layers and post-conv operations.
+
+        4. Subsequent Stage:
+           - Placed as element 2 of full chromosome during create_full_random_chromosome.
+        """
         return [self._generate_gene(self.vartype_conv2d[i], self.varbound_conv2d[i]) for i in range(len(self.vartype_conv2d))]
 
     def generate_hp_lstm_part(self):
-            return [self._generate_gene(self.vartype_hp_lstm[i], self.varbound_hp_lstm[i]) for i in range(len(self.vartype_hp_lstm))]
+        """
+        Generates random chromosome genes encoding recurrent LSTM blocks.
+
+        1. Input:
+           - None (accesses self.vartype_hp_lstm and self.varbound_hp_lstm).
+
+        2. Processing:
+           - Iterates across variable types and bounds, sampling random valid alleles via _generate_gene.
+
+        3. Output:
+           - list: Gene sequence parameterizing recurrent LSTM layers.
+
+        4. Subsequent Stage:
+           - Placed as element 3 of full chromosome during create_full_random_chromosome.
+        """
+        return [self._generate_gene(self.vartype_hp_lstm[i], self.varbound_hp_lstm[i]) for i in range(len(self.vartype_hp_lstm))]
 
 
     def generate_mlp_shared_part(self):
+        """
+        Generates random chromosome genes encoding dense MLP head and optimizer settings.
+
+        1. Input:
+           - None (accesses self.vartype_mlp_shared and self.varbound_mlp_shared).
+
+        2. Processing:
+           - Iterates across variable types and bounds, sampling random valid alleles via _generate_gene.
+
+        3. Output:
+           - list: Gene sequence parameterizing dense MLP layers, L1 regularization, and learning rate.
+
+        4. Subsequent Stage:
+           - Placed as element 4 of full chromosome during create_full_random_chromosome.
+        """
         return [self._generate_gene(self.vartype_mlp_shared[i], self.varbound_mlp_shared[i]) for i in range(len(self.vartype_mlp_shared))]
 
 
     def _generate_gene(self, vartype, varbound):
+        """
+        Generates a single allele value bounded by specified type and interval.
+
+        1. Input:
+           - vartype (str): Allele data type descriptor ('int' or 'real').
+           - varbound (tuple/list): Lower and upper parameter bounds [min_val, max_val].
+
+        2. Processing:
+           - Generates random integer via random.randint if vartype == 'int'.
+           - Generates random float via random.uniform if vartype == 'real'.
+
+        3. Output:
+           - int or float: Sampled random allele value within bounds.
+
+        4. Subsequent Stage:
+           - Invoked during gene generation and random mutation operations.
+        """
         if vartype == "int":
             return random.randint(varbound[0], varbound[1])
         elif vartype == "real":
@@ -285,6 +486,25 @@ class ChromosomeHelper:
         return None
 
     def generate_data_chromosome_part(self):
+        """
+        Generates random chromosome genes encoding preprocessing options and loss configuration.
+
+        1. Input:
+           - None (accesses preprocessing and loss options in self.config).
+
+        2. Processing:
+           - Samples discrete index for window duration in seconds.
+           - Samples discrete index for window overlap ratio.
+           - Samples binary loss function selector (0 = CrossEntropy, 1 = Focal Loss).
+           - Samples discrete index for focal gamma parameter.
+           - Samples discrete indices for class weight multipliers across all classes.
+
+        3. Output:
+           - list: Preprocessing and loss gene segment of length 4 + num_classes.
+
+        4. Subsequent Stage:
+           - Placed as element 0 of full chromosome during create_full_random_chromosome.
+        """
 
         winsize_gene = random.randint(0, len(self.config.data_preprocessing.WINDOW_SIZE_SECONDS_OPTIONS) - 1)
 
@@ -306,7 +526,24 @@ class ChromosomeHelper:
 
 
     def create_full_random_chromosome(self):
-        """Creates a full, unified chromosome with all possible stream genes."""
+        """
+        Creates a complete unified 6-part random chromosome for a candidate architecture.
+
+        1. Input:
+           - None (accesses configured active streams and generator methods).
+
+        2. Processing:
+           - Generates data_part via generate_data_chromosome_part.
+           - Samples random batch size index into batch_idx_part.
+           - Conditionally generates conv1d_part, conv2d_part, and lstm_part according to active streams.
+           - Generates mlp_shared_part via generate_mlp_shared_part.
+
+        3. Output:
+           - list: Unified 6-part chromosome [data_part, conv1d_part, conv2d_part, lstm_part, mlp_shared_part, batch_idx_part].
+
+        4. Subsequent Stage:
+           - Evaluated and added to initial population in GeneticAlgorithm.initialize_population.
+        """
         data_part = self.generate_data_chromosome_part()
         batch_idx_part = [random.randint(0, len(self.config.ga.BATCH_SIZES_OPTIONS) - 1)]
 
@@ -324,7 +561,26 @@ class ChromosomeHelper:
 
 
     def _mutate_hp_part(self, hp_part, vartypes, varbounds):
-        """Mutates a hyperparameter part on a per-gene basis."""
+        """
+        Applies probabilistic gene-level mutation to a hyperparameter chromosome part.
+
+        1. Input:
+           - hp_part (list): Hyperparameter chromosome slice to mutate.
+           - vartypes (list): Allele type descriptors ('int' or 'real').
+           - varbounds (list): Boundary intervals for each allele.
+
+        2. Processing:
+           - Copies the input chromosome part.
+           - For each gene, evaluates mutation chance (10% probability).
+           - For real-valued genes undergoing mutation, applies bounded local perturbation with 80% probability; otherwise resamples uniformly.
+           - For integer-valued genes, resamples uniformly within bounds.
+
+        3. Output:
+           - list: Mutated hyperparameter chromosome part.
+
+        4. Subsequent Stage:
+           - Called within GeneticAlgorithm.apply_mutation across architectural chromosome segments.
+        """
         mutated_part = hp_part[:]
 
         gene_mut_prob = 0.10
@@ -345,7 +601,23 @@ class ChromosomeHelper:
         return mutated_part
 
     def mutate_data_part(self, data_part):
-        """Mutates the data part on a per-gene basis."""
+        """
+        Applies probabilistic gene-level mutation to the data preprocessing and loss chromosome part.
+
+        1. Input:
+           - data_part (list): Data preprocessing chromosome slice.
+
+        2. Processing:
+           - Copies data_part slice.
+           - For each gene, evaluates mutation chance (10% probability).
+           - Resamples discrete indices for window size (i=0), overlap ratio (i=1), loss function (i=2), focal gamma (i=3), or class weights (i>=4).
+
+        3. Output:
+           - list: Mutated data preprocessing chromosome slice.
+
+        4. Subsequent Stage:
+           - Called within GeneticAlgorithm.apply_mutation.
+        """
         mutated_part = data_part[:]
         gene_mut_prob = 0.10
 
@@ -366,7 +638,24 @@ class ChromosomeHelper:
 
 
     def _crossover_single_point(self, p1_part, p2_part):
-        """The original single-point crossover."""
+        """
+        Executes single-point crossover between two chromosome parts.
+
+        1. Input:
+           - p1_part (list): Chromosome part from parent 1.
+           - p2_part (list): Chromosome part from parent 2.
+
+        2. Processing:
+           - Returns direct copies if part length <= 1.
+           - Selects a random integer split point within (1, len - 1).
+           - Splices p1[:point] + p2[point:] for child 1, and p2[:point] + p1[point:] for child 2.
+
+        3. Output:
+           - tuple: (c1_part, c2_part) containing recombined offspring parts.
+
+        4. Subsequent Stage:
+           - Called within crossover_part when single-point crossover is selected.
+        """
         if len(p1_part) <= 1: return p1_part[:], p2_part[:]
         point = random.randint(1, len(p1_part) - 1)
         c1_part = p1_part[:point] + p2_part[point:]
@@ -375,8 +664,23 @@ class ChromosomeHelper:
 
     def crossover_part(self, p1_part, p2_part, uniform_prob=0.9):
         """
-        Performs crossover, randomly choosing between uniform and single-point
-        to enhance diversity.
+        Recombines two parent chromosome parts, dynamically selecting between uniform and single-point crossover.
+
+        1. Input:
+           - p1_part (list): Chromosome part from parent 1.
+           - p2_part (list): Chromosome part from parent 2.
+           - uniform_prob (float, default=0.9): Probability of selecting uniform crossover over single-point crossover.
+
+        2. Processing:
+           - Returns direct copies if part length <= 1 or lengths mismatch.
+           - If uniform crossover selected (prob < uniform_prob), swaps each gene independently with 50% probability.
+           - Otherwise invokes _crossover_single_point.
+
+        3. Output:
+           - tuple: (c1_part, c2_part) containing two recombined child chromosome parts.
+
+        4. Subsequent Stage:
+           - Invoked in GeneticAlgorithm.crossover_and_mutate for each chromosome segment.
         """
         if len(p1_part) <= 1 or len(p1_part) != len(p2_part):
             return p1_part[:], p2_part[:]
@@ -398,7 +702,32 @@ class ChromosomeHelper:
 
 
 class GeneticAlgorithm:
+    """
+    Evolutionary Optimization Engine for Neural Architecture Search (NAS).
+
+    Executes a population-based evolutionary search optimizing multi-stream
+    neural network topologies and preprocessing hyperparameter configurations.
+
+    Key Mechanisms:
+    - Initialization: Evaluates initial random population with validity build checks.
+    - Fitness Evaluation: Multi-trial model training on dev partition with Macro-F1 scoring.
+    - Selection: Tournament selection picking parents based on ranked fitness.
+    - Crossover & Mutation: Multi-part crossover and bounds-constrained mutation.
+    - Checkpointing: Generation-by-generation serialization supporting paused/resumed runs.
+    - Early Stopping: Terminates search if no fitness improvement occurs over `patience` generations.
+    """
+
     def __init__(self, chromosome_helper, config, logger, run_dir, add_generations=None):
+        """
+        Initializes the Genetic Algorithm search instance.
+
+        Args:
+            chromosome_helper: Helper instance managing chromosome operations.
+            config: Configuration namespace containing search hyperparameters.
+            logger: Standard logging instance.
+            run_dir (str): Working directory for logs, checkpoints, and model weights.
+            add_generations (Optional[int]): Number of generations to extend if resuming.
+        """
         self.chromosome_helper = chromosome_helper
         self.config = config
         self.logger = logger
@@ -492,7 +821,7 @@ class GeneticAlgorithm:
         win_size_idx, overlap_idx = data_part[0], data_part[1]
         win_size_s = self.config.data_preprocessing.WINDOW_SIZE_SECONDS_OPTIONS[win_size_idx]
         overlap_r = self.config.data_preprocessing.OVERLAP_RATIO_OPTIONS[overlap_idx]
-        data_filename = f"data_ws_{win_size_s}s_ol_{overlap_r}.npz"
+        data_filename = f"{self.config.general.DATANAME_PREFIX}_ws_{win_size_s}s_ol_{overlap_r}.npz"
         data_filepath = os.path.join(self.config.data_preprocessing.DATA_CACHE_DIR, data_filename)
 
         try:
@@ -526,6 +855,16 @@ class GeneticAlgorithm:
                     hp1d=hp1d, hp2d=hp2d, hp_lstm=hp_lstm, hp_mlp=hp_mlp, loss_gene=loss_gene,
                     gamma=gamma, class_weights=class_weights
                 )
+                total_params = model.count_params()
+                model_size_kb = (total_params * 4) / 1024.0  # 4 bytes per float32 parameter
+                max_size_kb = getattr(self.config.ga, 'MAX_MODEL_SIZE_KB', None)
+
+                if max_size_kb is not None and model_size_kb > max_size_kb:
+                    self.logger.info(f"Model size ({model_size_kb:.2f} KB) exceeds limit of {max_size_kb} KB. Skipping.")
+                    del model, model_builder
+                    tf.keras.backend.clear_session()
+                    gc.collect()
+                    return 0.0  # Assign 0 fitness to models that exceed the limit
             except Exception as e:
                 self.logger.debug(f"Error building model: {e}. Returning 0 fitness.")
                 return 0.0
@@ -566,7 +905,7 @@ class GeneticAlgorithm:
         try:
             sample_win_size = self.config.data_preprocessing.WINDOW_SIZE_SECONDS_OPTIONS[0]
             sample_overlap = self.config.data_preprocessing.OVERLAP_RATIO_OPTIONS[0]
-            sample_data_filename = f"data_ws_{sample_win_size}s_ol_{sample_overlap}.npz"
+            sample_data_filename = f"{self.config.general.DATANAME_PREFIX}_ws_{sample_win_size}s_ol_{sample_overlap}.npz"
             sample_data_filepath = os.path.join(self.config.data_preprocessing.DATA_CACHE_DIR, sample_data_filename)
             sample_data = np.load(sample_data_filepath, allow_pickle=True)
             self.logger.info(f"Loaded sample data for initialization from {sample_data_filepath}")
@@ -826,26 +1165,22 @@ class GeneticAlgorithm:
 
             current_best_fitness = self.population[0][1]
 
-
-            #
-
-
-
-            #
-
-
             new_best_found = len(self.best_fitness_history) == 0 or current_best_fitness > self.best_fitness_history[-1]
 
             if new_best_found:
                  previous_best = self.best_fitness_history[-1] if self.best_fitness_history else 0.0
                  self.logger.info(f"✨ New Best Fitness Found: {current_best_fitness:.4f} (previously {previous_best:.4f}) ✨")
                  self.best_fitness_history.append(current_best_fitness)
-                 update_best_model_info(self, self.population[0][0], self.config, self.logger, self.run_dir)
+            else:
+                 # Maintain fitness history tracking without printing the "New Best" banner
+                 self.best_fitness_history.append(self.best_fitness_history[-1])
 
-
-
+            # Call this at the end of EVERY generation to refresh the GUI dashboard
+            self.logger.info(f"Updating generation {gen + 1} metrics for the GUI...")
+            update_best_model_info(self, self.population[0][0], self.config, self.logger, self.run_dir)
 
             self.logger.info(f"Generation {gen + 1} best fitness: {current_best_fitness:.4f}")
+
             self.logger.info(f"Top 3 fitnesses: {[round(ind[1], 4) for ind in self.population[:3]]}")
 
             best_chromosome = self.population[0][0]

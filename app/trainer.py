@@ -1,19 +1,34 @@
+import json
+import os
+from typing import Any, Dict, List, Optional, Tuple
+import numpy as np
 import tensorflow as tf
 from tensorflow.keras.utils import to_categorical
-from sklearn.metrics import *
-
-import numpy as np
+from sklearn.metrics import classification_report, confusion_matrix
 import utils
-import os
-import json
 from model_architectures import ModelBuilder
 
-import tensorflow as tf
 
+def _save_final_report(report: Dict[str, Any], run_dir: str) -> None:
+    """
+    Saves and appends the final evaluation report to a JSON file.
 
+    1. Input:
+       - report (Dict[str, Any]): Classification metrics dictionary (precision, recall, f1-score, accuracy) on test cohort.
+       - run_dir (str): Target directory path for run artifacts.
 
-def _save_final_report(report, run_dir):
-    """Saves the final classification report to a single JSON file."""
+    2. Processing:
+       - Ensures destination directory exists via os.makedirs.
+       - Bundles report dictionary with ISO timestamp from utils.get_timestamp().
+       - Reads existing final_test_results.json if present; initializes empty list upon missing or invalid file.
+       - Appends new report entry and serializes back to disk with indentation.
+
+    3. Output:
+       - None (persists final_test_results.json).
+
+    4. Subsequent Stage:
+       - Consumed by post-hoc evaluation tools, GUI results inspection tabs, and PI summary reports.
+    """
     output_dir = os.path.join(run_dir)
     os.makedirs(output_dir, exist_ok=True)
 
@@ -43,13 +58,41 @@ def _save_final_report(report, run_dir):
         print(f"Error saving final classification report to {file_path}: {e}")
 
 
-
-
-
-def retrain_and_evaluate_best_model(best_individual_parts, best_individual_fitness, config, logger, run_dir, epochs_retrain=50):
+def retrain_and_evaluate_best_model(
+    best_individual_parts: list,
+    best_individual_fitness: float,
+    config: Any,
+    logger: Any,
+    run_dir: str,
+    epochs_retrain: int = 50
+) -> None:
     """
-    Loads the dataset for the best individual, retrains the model, evaluates it, and saves the results.
-    This version correctly decodes the unified chromosome structure.
+    Retrains the champion architecture on pooled (Train + Validation) data and evaluates on held-out test subjects.
+
+    1. Input:
+       - best_individual_parts (list): Unified chromosome parts [data_part, hp1d, hp2d, hp_lstm, hp_mlp, batch_idx_part].
+       - best_individual_fitness (float): Peak validation fitness score achieved by the champion during genetic search.
+       - config (Any): Global configuration namespace.
+       - logger (Any): Active logging instance.
+       - run_dir (str): Working directory for artifact persistence.
+       - epochs_retrain (int, default=50): Epoch count for final retraining.
+
+    2. Processing:
+       - Decodes optimal window length and overlap ratio from data_part to load corresponding preprocessed .npz dataset.
+       - Decodes loss gene, focal gamma parameter, cost-sensitive class weights, and batch size.
+       - Reconstructs neural network topology via ModelBuilder.build_model.
+       - Concatenates train and validation partitions into a pooled training dataset.
+       - Executes model.fit across epochs_retrain epochs.
+       - Evaluates final model on held-out test subjects, computing test classification report and metrics.
+       - Persists retrained .keras model and parameter JSON via utils.save_model_and_params.
+       - Appends final evaluation metrics to final_test_results.json via _save_final_report.
+       - Clears Keras backend session via tf.keras.backend.clear_session().
+
+    3. Output:
+       - None (persists final_retrained_model.keras, metadata JSON, and final_test_results.json).
+
+    4. Subsequent Stage:
+       - Executed at the conclusion of GeneticAlgorithm.run() or invoked standalone from app/retrain.py.
     """
     logger.info("--- Starting Final Retraining and Evaluation on Best Model ---")
 
@@ -58,7 +101,7 @@ def retrain_and_evaluate_best_model(best_individual_parts, best_individual_fitne
     win_idx, over_idx = data_part[0], data_part[1]
     win_size_s = config.data_preprocessing.WINDOW_SIZE_SECONDS_OPTIONS[win_idx]
     overlap_r = config.data_preprocessing.OVERLAP_RATIO_OPTIONS[over_idx]
-    data_filename = f"data_ws_{win_size_s}s_ol_{overlap_r}.npz"
+    data_filename = f"{config.general.DATANAME_PREFIX}_ws_{win_size_s}s_ol_{overlap_r}.npz"
     data_filepath = os.path.join(config.data_preprocessing.DATA_CACHE_DIR, data_filename)
 
     logger.info(f"Loading best dataset configuration: {data_filename}")
@@ -174,17 +217,51 @@ def retrain_and_evaluate_best_model(best_individual_parts, best_individual_fitne
 
 
 class ModelTrainer:
+    """
+    Orchestrates candidate model training, evaluation, and fitness metric computation for the Genetic Algorithm.
+    """
+
     def __init__(self, config, logger):
+        """
+        Initializes the ModelTrainer execution engine.
+
+        1. Input:
+           - config (SimpleNamespace): Global configuration namespace containing training parameters and search settings.
+           - logger (logging.Logger): Active logging instance for recording training cycles.
+
+        2. Processing:
+           - Stores configuration namespace reference as self.config.
+           - Stores logger reference as self.logger.
+
+        3. Output:
+           - Initialized ModelTrainer instance.
+
+        4. Subsequent Stage:
+           - Instantiated in GeneticAlgorithm.__init__ to manage candidate training and fitness evaluation.
+        """
         self.config = config
         self.logger = logger
 
-
-
-
-
-
     def _calculate_auc_roc_macro(self, y_true, y_pred_probs, num_classes):
-        """Calculates macro-averaged AUC ROC for multi-class classification."""
+        """
+        Calculates macro-averaged Area Under the ROC Curve for multi-class classification.
+
+        1. Input:
+           - y_true (np.ndarray): 1D array of ground-truth integer class labels of shape (N,).
+           - y_pred_probs (np.ndarray): Predicted class probability distributions of shape (N, num_classes).
+           - num_classes (int): Total number of distinct target activity classes.
+
+        2. Processing:
+           - Checks if num_classes <= 1 or unique ground truth labels < 2, returning 0.0 if so.
+           - Invokes sklearn.metrics.roc_auc_score using One-vs-Rest ('ovr') and macro averaging.
+           - Catches potential ValueError (e.g. missing classes in test partition) and returns safe 0.0 fallback.
+
+        3. Output:
+           - float: Macro-averaged ROC-AUC score bounded in [0.0, 1.0].
+
+        4. Subsequent Stage:
+           - Utilized in train_and_evaluate when OPTIMIZATION_METRIC is set to 'auc_roc_macro'.
+        """
         if num_classes <= 1:
             return 0.0
         if len(np.unique(y_true)) < 2:
@@ -207,8 +284,24 @@ class ModelTrainer:
 
     def evaluate_on_validation_set(self, model, data_dict):
         """
-        Evaluates a model on BOTH validation and test sets.
-        Returns: (val_report, val_cm, test_report, test_cm)
+        Evaluates a trained model across both validation and test partitions without retraining.
+
+        1. Input:
+           - model (tf.keras.Model): Candidate neural network model.
+           - data_dict (dict): Partitioned dataset dictionary containing validation and test arrays.
+
+        2. Processing:
+           - Prepares validation and test inputs formatted for active streams (1D-CNN, 2D-CNN, LSTM).
+           - Executes batch inference on validation set, extracting predicted labels via argmax.
+           - Computes validation classification report dictionary and confusion matrix list.
+           - Executes batch inference on test set, extracting predicted labels via argmax.
+           - Computes test classification report dictionary and confusion matrix list.
+
+        3. Output:
+           - tuple: (val_report, val_cm, test_report, test_cm) containing metric dictionaries and confusion matrices.
+
+        4. Subsequent Stage:
+           - Used by GeneticAlgorithm._get_fitness for candidate verification, checkpointing, and GUI progress displays.
         """
 
 
@@ -285,8 +378,32 @@ class ModelTrainer:
     def train_and_evaluate(self, model, data_dict, batch_size, epochs,
                            loss_type_gene, class_weights_values, fit_verbose, run_dir):
         """
-        Trains the model and evaluates it on validation and test sets.
-        This version correctly prepares input data based on ACTIVE_STREAMS.
+        Trains the candidate neural network and computes the target optimization fitness value.
+
+        1. Input:
+           - model (tf.keras.Model): Compiled candidate Keras neural network.
+           - data_dict (dict): Partitioned dataset containing dev, valid, and test numpy arrays.
+           - batch_size (int): Mini-batch training sample count.
+           - epochs (int): Maximum training epochs.
+           - loss_type_gene (int): Loss function selector (0 = CrossEntropy, 1 = Focal Loss).
+           - class_weights_values (np.ndarray or None): Cost-sensitive alpha multipliers for class balancing.
+           - fit_verbose (int): Keras fit verbosity flag (0 = silent, 1 = progress bar, 2 = one line per epoch).
+           - run_dir (str): Run directory path for saving evaluation artifacts.
+
+        2. Processing:
+           - Converts ground-truth training and validation labels to categorical one-hot matrices.
+           - Selects active input stream tensors (1D temporal and/or 2D spectrogram).
+           - Configures EarlyStopping (monitor='val_loss', patience=20) and TimeStopping callbacks.
+           - Executes model training using model.fit; catches any training divergence/interruption and returns 0.0 fitness.
+           - Evaluates trained model on validation split, computing the target metric (global macro F1, accuracy, per-class F1/precision/recall, or ROC-AUC).
+           - Evaluates trained model on test split, computing per-class metrics and confusion matrix.
+           - Persists validation and test classification reports to test_results.json via _save_classification_reports.
+
+        3. Output:
+           - float: Scalar validation fitness value for candidate ranking within the Genetic Algorithm.
+
+        4. Subsequent Stage:
+           - Returned to GeneticAlgorithm._calculate_fitness to establish individual fitness in the GA population.
         """
         y_dev_cat = to_categorical(data_dict["y_dev"], num_classes=data_dict["num_classes"])
         y_valid_cat = to_categorical(data_dict["y_valid"], num_classes=data_dict["num_classes"])
@@ -354,22 +471,65 @@ class ModelTrainer:
                                                 target_names=[str(l) for l in data_dict["class_labels"]],
                                                 digits=4, zero_division=0, output_dict=True)
 
-        metric_choice = self.config.ga.OPTIMIZATION_METRIC
+        metric_choice = getattr(self.config.ga, 'OPTIMIZATION_METRIC', 'f1_macro').lower()
+        target_class = getattr(self.config.ga, 'OPTIMIZATION_TARGET_CLASS', None)
+
         fitness_value = 0.0
 
-        if metric_choice == "accuracy":
-            fitness_value = val_report_dict.get("accuracy", 0.0)
-        elif metric_choice == "f1_macro":
-            fitness_value = val_report_dict.get("macro avg", {}).get("f1-score", 0.0)
-        elif metric_choice == "precision_macro":
-            fitness_value = val_report_dict.get("macro avg", {}).get("precision", 0.0)
-        elif metric_choice == "recall_macro":
-            fitness_value = val_report_dict.get("macro avg", {}).get("recall", 0.0)
-        elif metric_choice == "auc_roc_macro":
-            fitness_value = self._calculate_auc_roc_macro(y_true_valid_labels, y_pred_valid_probs, data_dict["num_classes"])
+        # --- DYNAMIC PER-CLASS OPTIMIZATION ---
+        if target_class is not None:
+            from sklearn.metrics import precision_recall_fscore_support
+
+            # Map the class string label to its integer array index dynamically
+            class_labels_list = [str(label) for label in data_dict["class_labels"]]
+
+            if str(target_class) in class_labels_list:
+                target_class_idx = class_labels_list.index(str(target_class))
+            else:
+                # Safe fallback in case they loaded an older configuration saved with an integer
+                try:
+                    target_class_idx = int(target_class)
+                except ValueError:
+                    self.logger.error(f"Target class '{target_class}' not found in active dataset labels: {class_labels_list}. Fitness set to 0.0")
+                    return 0.0
+
+            all_labels = list(range(data_dict["num_classes"]))
+
+            if target_class_idx not in all_labels:
+                self.logger.error(f"Class index {target_class_idx} is out of bounds for the current dataset. Fitness set to 0.0")
+                return 0.0
+
+            precision_arr, recall_arr, f1_arr, _ = precision_recall_fscore_support(
+                y_true_valid_labels, y_pred_valid_labels, labels=all_labels, zero_division=0
+            )
+
+            if metric_choice in ["f1", "f1_score"]:
+                fitness_value = f1_arr[target_class_idx]
+            elif metric_choice in ["precision", "pr"]:
+                fitness_value = precision_arr[target_class_idx]
+            elif metric_choice in ["recall", "rc"]:
+                fitness_value = recall_arr[target_class_idx]
+            else:
+                self.logger.error(f"Unknown per-class metric '{metric_choice}'. Defaulting to 'f1'.")
+                fitness_value = f1_arr[target_class_idx]
+
+            self.logger.info(f"==> GA Target -> Class: '{target_class}' (Index: {target_class_idx}) | Metric: {metric_choice.upper()} | Score: {fitness_value:.4f}")
+
+        # --- FALLBACK: STANDARD GLOBAL MACRO OPTIMIZATION ---
         else:
-            self.logger.warning(f"Unknown OPTIMIZATION_METRIC: '{metric_choice}'. Defaulting to 'f1_macro'.")
-            fitness_value = val_report_dict.get("macro avg", {}).get("f1-score", 0.0)
+            if metric_choice == "accuracy":
+                fitness_value = val_report_dict.get("accuracy", 0.0)
+            elif metric_choice == "f1_macro":
+                fitness_value = val_report_dict.get("macro avg", {}).get("f1-score", 0.0)
+            elif metric_choice == "precision_macro":
+                fitness_value = val_report_dict.get("macro avg", {}).get("precision", 0.0)
+            elif metric_choice == "recall_macro":
+                fitness_value = val_report_dict.get("macro avg", {}).get("recall", 0.0)
+            elif metric_choice == "auc_roc_macro":
+                fitness_value = self._calculate_auc_roc_macro(y_true_valid_labels, y_pred_valid_probs, data_dict["num_classes"])
+            else:
+                self.logger.warning(f"Unknown OPTIMIZATION_METRIC: '{metric_choice}'. Defaulting to 'f1_macro'.")
+                fitness_value = val_report_dict.get("macro avg", {}).get("f1-score", 0.0)
 
 
 
@@ -387,8 +547,20 @@ class ModelTrainer:
         y_pred_test_labels = np.argmax(y_pred_test_probs, axis=1)
         y_true_test_labels = data_dict["y_test"].flatten()
 
-        test_f1_macro = f1_score(y_true_test_labels, y_pred_test_labels, average="macro", zero_division=0)
-        self.logger.info(f"Test F1-score (macro): {test_f1_macro:.4f}")
+        # --- NEW CODE: Per-class Precision, Recall, and F1-Score ---
+        from sklearn.metrics import precision_recall_fscore_support
+
+        labels_list = list(range(len(data_dict["class_labels"])))
+        precision, recall, f1, _ = precision_recall_fscore_support(
+            y_true_test_labels, y_pred_test_labels, labels=labels_list, zero_division=0
+        )
+
+        self.logger.info("Per-Class Test Metrics:")
+        for i, class_name in enumerate(data_dict["class_labels"]):
+            self.logger.info(
+                f"  -> Class '{class_name}' | Precision: {precision[i]:.4f} | Recall: {recall[i]:.4f} | F1: {f1[i]:.4f}"
+            )
+        # -----------------------------------------------------------
         self.logger.info("Test Classification Report:\n" +
                          classification_report(y_true_test_labels, y_pred_test_labels,
                                                labels = list(range(len(data_dict["class_labels"]))),
@@ -412,7 +584,26 @@ class ModelTrainer:
 
 
     def _save_classification_reports(self, val_report, test_report, run_dir):
-        """Saves validation and test classification reports to a single JSON file."""
+        """
+        Saves validation and test classification reports to a timestamped record in JSON format.
+
+        1. Input:
+           - val_report (dict): Validation split classification metrics report dictionary.
+           - test_report (dict): Test split classification metrics report dictionary.
+           - run_dir (str): Run directory path for saving results.
+
+        2. Processing:
+           - Ensures the run directory exists via os.makedirs.
+           - Prepares new report payload containing validation report, test report, and current timestamp.
+           - Loads existing test_results.json if present; initializes empty list upon missing or invalid file.
+           - Appends new report entry and writes updated list back to test_results.json.
+
+        3. Output:
+           - None (persists test_results.json).
+
+        4. Subsequent Stage:
+           - Consumed by post-run plotting scripts (app/plot.py) and rule extraction (app/rule.py) to track fitness progression.
+        """
         output_dir = os.path.join(run_dir)
         os.makedirs(output_dir, exist_ok=True)
         

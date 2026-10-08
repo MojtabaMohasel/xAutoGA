@@ -10,7 +10,7 @@ import numpy as np
 from ruleopt import RUGClassifier
 from ruleopt.explainer import Explainer
 from ruleopt.rule_cost import Gini
-from ruleopt.solver import ORToolsSolver
+from ruleopt.solver import HiGHSSolver
 from sklearn.metrics import *
 from sklearn.model_selection import StratifiedKFold, train_test_split
 
@@ -18,7 +18,24 @@ from data_loader import load_individual_generations, flatten_generations_data, g
 
 
 def get_gene_type(gene_name):
-    """Returns the data type of a gene based on its name."""
+    """
+    Determines the variable data type ('float', 'int', or 'categorical') for a named chromosome gene.
+
+    Input:
+        gene_name (str): Identifier of the hyperparameter (e.g. 'dropout_rate', 'filters', 'activation').
+
+    Processing:
+        - Returns 'float' for continuous regularizers ('dropout_rate', 'l1_reg', 'learning_rate', 'recurrent_dropout').
+        - Returns 'int' for integer discrete counts ('filters', 'kernel_size', 'strides', 'units').
+        - Returns 'categorical' for discrete choices and binary toggles ('is_active', 'activation', 'padding', 'pool_type', etc.).
+
+    Output:
+        str: Gene type classifier string ('float', 'int', or 'categorical').
+
+    Subsequent Stage:
+        - In rule.py: Passed into generate_features_and_types() to align each column of feature matrix X
+          with its mathematical interpretation during RuleOpt decision tree extraction.
+    """
     if gene_name in ["dropout_rate", "l1_reg", "learning_rate", 'recurrent_dropout']:
         return "float"
     elif gene_name in ["filters", "kernel_size", "strides", "units"]:
@@ -34,8 +51,29 @@ def get_gene_type(gene_name):
 
 def generate_features_and_types(config, num_classes):
     """
-    Generates lists of feature names and their types for the active streams
-    in the chromosome, matching the intelligent chromosome generation.
+    Constructs feature column names and data types matching the flattened chromosome layout.
+
+    Input:
+        config (dict): Run configuration dictionary containing network_structure and active stream flags.
+        num_classes (int): Number of target classification categories.
+
+    Processing:
+        1. Emits data-level feature names and types ('Data_WindowSize_Index', 'Data_OverlapRatio_Index',
+           'Data_LossFunction_Type', 'Data_LossFunction_Gamma_Index', 'Data_ClassWeight_<k>_Idx').
+        2. Iterates over active neural streams (CNN-1D, CNN-2D, LSTM) adding block-level feature names
+           (e.g. 'Conv1D_Block_0_filters', 'Conv1D_Post_dropout_rate') and querying get_gene_type().
+        3. Appends shared MLP head features and global network learning parameters ('Network_l1_reg', 'Network_learning_rate').
+        4. Appends training batch size feature name ('Training_BatchSize_Idx').
+        5. Validates identical lengths between feature_names and feature_types via assertion.
+
+    Output:
+        Tuple[List[str], List[str]]:
+            - feature_names (List[str]): Ordered column names corresponding to columns of matrix X.
+            - feature_types (List[str]): Corresponding variable types ('float', 'int', 'categorical').
+
+    Subsequent Stage:
+        - In rule.py: Passed to build_decoding_maps() and Explainer.retrieve_rule_details() to map
+          mathematical tree splits back to human-readable design rules.
     """
     feature_names, feature_types = [], []
     ns = config["network_structure"]
@@ -160,8 +198,29 @@ def generate_features_and_types(config, num_classes):
 
 def build_decoding_maps(config, feature_names, feature_types):
     """
-    Parses the config and feature lists to create comprehensive decoding maps.
-    This version correctly looks up bounds and options for every feature type.
+    Constructs decoding dictionaries translating encoded gene indices into original parameter values.
+
+    Input:
+        config (dict): Run configuration dictionary.
+        feature_names (List[str]): Ordered list of feature names.
+        feature_types (List[str]): Corresponding feature variable types ('float', 'int', 'categorical').
+
+    Processing:
+        1. Initializes mapping containers for types, numerical bounds, and categorical label lists.
+        2. Maps data preprocessing indices to human-readable option arrays (window size, overlap ratio, loss type, gamma, class weights).
+        3. Identifies block-level architectural features (conv, lstm, mlp) and looks up their defined search bounds.
+        4. Associates categorical block parameters with corresponding string labels (e.g. activation functions, padding modes, pool types).
+        5. Associates training batch size index with configured batch size values.
+
+    Output:
+        dict: Composite decoding map dictionary containing:
+            - "types": {feature_name: "real" | "int" | "categorical"}
+            - "bounds": {feature_name: [min_val, max_val]}
+            - "cat_maps": {feature_name: [option_0, option_1, ...]}
+
+    Subsequent Stage:
+        - In rule.py: Passed into format_condition() and find_robust_rules() to convert mathematical
+          split inequalities into intuitive human-readable design recommendations.
     """
     maps = {"types": {}, "bounds": {}, "cat_maps": {}}
     ns = config["network_structure"]
@@ -226,7 +285,24 @@ def build_decoding_maps(config, feature_names, feature_types):
     return maps
 
 def is_rule_valid(rule):
-    """Checks if a rule contains conditions for blocks that it also deactivates."""
+    """
+    Validates logical consistency of an extracted rule to prevent contradictory condition clauses.
+
+    Input:
+        rule (dict): Rule dictionary containing 'rule' conditions mapping feature names to bound bounds {'lb': ..., 'ub': ...}.
+
+    Processing:
+        1. Scans rule conditions for layer-internal parameters (e.g. 'Conv1D_Block_0_filters').
+        2. Checks whether the parent block's activation toggle ('..._is_active') is also constrained.
+        3. If a parameter condition is specified for a block that the rule simultaneously deactivates
+           (i.e. is_active upper bound <= 0.5), marks the rule as logically invalid.
+
+    Output:
+        bool: True if the rule conditions are internally consistent; False if logically contradictory.
+
+    Subsequent Stage:
+        - In rule.py: Used in find_robust_rules() and display_best_rules() to filter out degenerate rules.
+    """
     conditions = rule["rule"]
     for feature in conditions:
 
@@ -243,7 +319,27 @@ def is_rule_valid(rule):
 
 
 def format_condition(feature, cond, decoding_maps):
-    """Formats a single rule condition into a human-readable string."""
+    """
+    Formats a single numerical decision-tree inequality into a human-readable statement.
+
+    Input:
+        feature (str): Feature column name (e.g. 'Data_WindowSize_Index', 'Conv1D_Block_0_filters').
+        cond (dict): Inequality bounds dict with lower bound 'lb' and upper bound 'ub'.
+        decoding_maps (dict): Decoding lookup maps produced by build_decoding_maps().
+
+    Processing:
+        1. Checks variable type ('categorical', 'int', or 'real').
+        2. For categorical features: translates integer range [lb, ub] into corresponding discrete labels
+           (e.g. "Data_WindowSize == 4.0" or "Activation in ['relu', 'elu']").
+        3. For integer features: formats integer interval "min <= feature <= max".
+        4. For real continuous features: formats decimal interval with 4 digits of precision "min <= feature <= max".
+
+    Output:
+        str: Human-readable condition clause string.
+
+    Subsequent Stage:
+        - In rule.py: Chained together with ' AND ' to construct full IF-THEN explanation rules.
+    """
     ftype = decoding_maps["types"].get(feature, "real")
     lb, ub = cond["lb"], cond["ub"]
 
@@ -294,8 +390,27 @@ def format_condition(feature, cond, decoding_maps):
 
 
 def display_best_rules(all_rules, class_label, decoding_maps, num_rules=10):
-    """Filters, sorts, and prints the top rules for a specific class in a readable format."""
+    """
+    Filters, ranks, and prints the top surrogate rules predicting a target performance class.
 
+    Input:
+        all_rules (List[dict]): List of candidate rule dictionaries extracted from RUGClassifier.
+        class_label (int): Target quartile class (e.g. 2 for Top 25%, 0 for Bottom 25%).
+        decoding_maps (dict): Decoding maps produced by build_decoding_maps().
+        num_rules (int, optional): Maximum number of top rules to display (default: 10).
+
+    Processing:
+        1. Filters rules matching target class label that pass is_rule_valid() validation.
+        2. Sorts rules descending by weight and ascending by condition complexity count.
+        3. Formats each rule's conditions using format_condition().
+        4. Prints formatted IF-THEN rule structures with weights and condition counts to standard output.
+
+    Output:
+        None: Prints formatted rules to stdout console.
+
+    Subsequent Stage:
+        - Provides immediate console visibility into discovered neural architecture design heuristics.
+    """
     active_rules = [
         r for r in all_rules if r["label"] == class_label and is_rule_valid(r)
     ]
@@ -345,23 +460,37 @@ def find_robust_rules(
     max_rmp_calls=30,
 ):
     """
-    Performs k-fold cross-validation to find the most consistent and robust rules
-    for a specified target class using the RUGClassifier.
+    Performs stratified k-fold cross-validation to extract robust, generalizable surrogate design rules.
 
-    This function trains a new model on each fold, extracts the high-weight rules,
-    aggregates them, and prints a sorted list of the most frequent and impactful rules.
+    Input:
+        X (np.ndarray): Flattened chromosome feature matrix of shape (num_individuals, num_genes).
+        y (np.ndarray): Discretized performance quartile target labels of shape (num_individuals,)
+                        where 2 = Top 25% (High Performance), 1 = Middle 50%, 0 = Bottom 25% (Low Performance).
+        feature_names (List[str]): Feature column names matching columns in X.
+        decoding_maps (dict): Decoding maps dictionary generated by build_decoding_maps().
+        target_class (int): Quartile label to extract rules for (e.g. 2 for high performance, 0 for low performance).
+        n_splits (int, optional): Number of stratified folds for cross-validation (default: 10).
+        top_n_rules (int, optional): Number of top recurring rules to return (default: 10).
+        min_weight (float, optional): Minimum RuleOpt rule weight threshold (default: 0.5).
+        max_depth (int, optional): Maximum decision tree depth in RUGClassifier (default: 8).
+        max_rmp_calls (int, optional): Maximum restricted master problem iterations in column generation (default: 30).
 
-    Args:
-        X (np.ndarray): The feature data.
-        y (np.ndarray): The target labels.
-        feature_names (list): A list of names for each feature column in X.
-        decoding_maps (dict): The dictionary used by `format_condition` to make rules readable.
-        target_class (int): The class label for which to find predictive rules.
-        n_splits (int, optional): The number of folds for cross-validation. Defaults to 10.
-        top_n_rules (int, optional): The number of top rules to print in the final summary. Defaults to 10.
-        min_weight (float, optional): The minimum weight a rule must have to be considered. Defaults to 0.5.
-        max_depth (int, optional): The max_depth parameter for the RUGClassifier's trees. Defaults to 8.
-        max_rmp_calls (int, optional): The max_rmp_calls parameter for the RUGClassifier. Defaults to 30.
+    Processing:
+        1. Splits (X, y) into stratified training and validation folds.
+        2. Fits a RuleOpt RUGClassifier (HiGHSSolver, Gini cost, balanced class weights) on each fold.
+        3. Uses RuleOpt Explainer to extract mathematical rule inequalities and their associated weights.
+        4. Filters rules for target_class passing is_rule_valid() and exceeding min_weight.
+        5. Aggregates identical rules across folds using a canonical condition key.
+        6. Ranks rules by cross-validation stability (fold frequency count) and average weight.
+        7. Formats the top rules into human-readable text blocks using format_condition().
+
+    Output:
+        str: Formatted multi-line text report detailing the top recurring surrogate rules, their
+        cross-validation stability count, and their average model weights.
+
+    Subsequent Stage:
+        - Printed in terminal output, rendered in GUI Explainability tab, and passed into LLM prompt
+          synthesizer to formulate natural-language neural design principles.
     """
 
     kf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)
@@ -380,7 +509,7 @@ def find_robust_rules(
         X_val, y_val = X[val_index], y[val_index]
 
         rug = RUGClassifier(
-            solver=ORToolsSolver(),
+            solver=HiGHSSolver(),
             max_rmp_calls=max_rmp_calls,
             rule_cost=Gini(),
             random_state=fold,
@@ -511,7 +640,28 @@ import argparse
 
 def main(run_id):
     """
-    Main function to run the rule extraction process for a given run_id.
+    Main execution workflow for extracting explainable rule-based architectural design heuristics.
+
+    Input:
+        run_id (str): Run folder name under the 'results/' directory.
+
+    Processing:
+        1. Loads run configuration from results/<run_id>/config.json.
+        2. Loads all archived generation populations via load_individual_generations().
+        3. Flattens generational individuals into feature matrix X and fitness vector y via flatten_generations_data().
+        4. Reconstructs chromosome feature names and data types via generate_features_and_types().
+        5. Asserts chromosome feature length matches feature names count.
+        6. Discretizes fitness values into performance quartiles (0 = bottom 25%, 1 = middle 50%, 2 = top 25%).
+        7. Builds decoding maps using build_decoding_maps().
+        8. Executes stratified k-fold rule extraction via find_robust_rules() for both high-performing
+           and low-performing model cohorts.
+
+    Output:
+        None: Prints high-performance and low-performance rule reports to standard output.
+
+    Subsequent Stage:
+        - Rules provide transparent design heuristics for researchers and can be consumed by the
+          GUI or LLM synthesis pipelines.
     """
     base_dir = "results"
     run_dir = os.path.join(base_dir, run_id)

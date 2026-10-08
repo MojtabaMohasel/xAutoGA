@@ -17,14 +17,46 @@ from model_architectures import ModelBuilder
 
 
 def load_config(config_path):
-    """Loads a JSON config file and converts it to a SimpleNamespace."""
+    """
+    Loads a JSON configuration file and converts it into a hierarchical SimpleNamespace.
+
+    Input:
+        config_path (str): Filepath to the saved run JSON configuration (e.g. 'results/<run_id>/config.json').
+
+    Processing:
+        1. Deserializes the JSON file into nested Python dictionaries and lists.
+        2. Recursively parses dictionaries into types.SimpleNamespace objects to enable dot-access notation.
+        3. Preserves dictionary keys as integers when all keys are numeric strings (e.g. per-class weight maps).
+
+    Output:
+        types.SimpleNamespace: Hierarchical namespace object representing the full run configuration.
+
+    Subsequent Stage:
+        - Passed directly to build_derived_ga_params(config) to assemble derived search bounds and gene types.
+    """
     with open(config_path, 'r') as f:
         config_dict = json.load(f)
 
     def dict_to_sns(d):
+        """
+        Recursively converts nested dictionaries into SimpleNamespace objects.
+
+        Input:
+            d (Any): Arbitrary object (dict, list, or scalar value) to transform.
+
+        Processing:
+            - If dict with all integer-string keys, converts keys to int and recurses on values.
+            - If standard dict, converts to SimpleNamespace with recursively transformed attributes.
+            - If list, recursively applies transformation across all elements.
+            - Otherwise returns primitive scalar unchanged.
+
+        Output:
+            Union[SimpleNamespace, dict, list, Any]: Transformed object hierarchy.
+
+        Subsequent Stage:
+            - Enables dot-accessible attribute syntax throughout the configuration object.
+        """
         if isinstance(d, dict):
-
-
             if d and all(k.isdigit() for k in d.keys()):
                  return {int(k): dict_to_sns(v) for k, v in d.items()}
 
@@ -32,8 +64,6 @@ def load_config(config_path):
         elif isinstance(d, list):
             return [dict_to_sns(i) for i in d]
         return d
-
-
 
     return dict_to_sns(config_dict)
 
@@ -43,8 +73,25 @@ def load_config(config_path):
 
 def build_derived_ga_params(config):
     """
-    This is a simplified version of the function in main_app.py, needed to
-    correctly initialize ChromosomeHelper.
+    Dynamically builds chromosome gene order, variable bounds, and variable types for retraining.
+
+    Input:
+        config (types.SimpleNamespace): Hierarchical configuration object loaded from run directory.
+
+    Processing:
+        1. Assembles fixed gene order lists for Conv, Post-Conv, LSTM, MLP, and Network parameters.
+        2. Maps continuous hyperparameter names ('dropout_rate', 'l1_reg', 'learning_rate') to 'real'
+           and categorical/discrete parameters to 'int'.
+        3. Multiplies block-level bounds by configured layer counts (N_CONV_BLOCKS_1D, N_CONV_BLOCKS_2D,
+           N_LSTM_BLOCKS, N_MLP_BLOCKS) and appends post-processing bounds.
+        4. Injects VARTYPE and VARBOUND lists into config.derived_ga_params.
+
+    Output:
+        types.SimpleNamespace: Configuration object enriched with complete derived GA vector boundaries.
+
+    Subsequent Stage:
+        - In retrain.py: Passed to retrain_and_evaluate_best_model() to configure ChromosomeHelper
+          for decoding chromosome parts into Keras network layers.
     """
     ns = config.network_structure
     CONV_GENE_ORDER = ['is_active', 'filters', 'kernel_size', 'activation', 'padding', 'strides', 'use_bn', 'use_pool', 'pool_type']
@@ -95,6 +142,28 @@ def build_derived_ga_params(config):
     return config
 
 def main():
+    """
+    Main entry point for standalone retraining of the best evolved model from a completed GA run.
+
+    Input:
+        Command-line argument 'run_id' (str) identifying the target run directory under 'results/'.
+
+    Processing:
+        1. Parses command line arguments to locate results/<run_id>.
+        2. Validates existence of config.json and best_individual.pkl.
+        3. Loads configuration and computes derived search bounds.
+        4. Deserializes best individual chromosome tuple (chromosome_parts, fitness_score).
+        5. Multiplies trial epoch count by 4 for extended retraining.
+        6. Calls retrain_and_evaluate_best_model() to train on pooled Train+Validation data
+           and evaluate on held-out Test subjects.
+
+    Output:
+        None: Exports retrained Keras model checkpoint (*.keras), training history,
+        confusion matrix, and test classification report into the run directory.
+
+    Subsequent Stage:
+        - Produces final publication-ready evaluation metrics and serialized model weights.
+    """
     parser = argparse.ArgumentParser(description="Retrain and evaluate the best model from a GA run.")
     parser.add_argument(
         "run_id",

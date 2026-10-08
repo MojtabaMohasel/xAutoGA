@@ -13,6 +13,7 @@ import pandas as pd
 import re
 import glob
 import time
+import threading
 
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -20,7 +21,7 @@ from PyQt6.QtWidgets import (
     QLineEdit, QFileDialog, QMessageBox, QScrollArea, QGridLayout,
     QRadioButton, QFrame, QFormLayout, QButtonGroup, QTableView,
     QProgressBar, QGroupBox, QSlider, QSpinBox, QDoubleSpinBox,
-    QCheckBox, QLayout, QTextEdit,QListWidget
+    QCheckBox, QLayout, QTextEdit,QListWidget,QComboBox
 )
 from PyQt6.QtGui import QFont, QPixmap, QStandardItemModel, QStandardItem, QSyntaxHighlighter, QTextCharFormat, QColor, QTextCursor
 from PyQt6.QtCore import Qt, QProcess, QObject, pyqtSignal, QThread, pyqtSlot
@@ -186,16 +187,16 @@ class ConfusionMatrixPlotter(QWidget):
 
 
 class AnalysisContextHandler(FileSystemEventHandler):
-    """A watchdog handler that emits a signal when the context file is modified."""
+    """A watchdog handler that emits a signal when the context file is modified or created."""
     def __init__(self, worker):
         super().__init__()
         self.worker = worker
 
-    def on_modified(self, event):
-
-        if not event.is_directory and os.path.basename(event.src_path) == "run_analysis_context.json":
-            print(f"AnalysisContextHandler detected change in: {event.src_path}")
-            self.worker.trigger_update()
+    def on_any_event(self, event):
+        if not event.is_directory and os.path.basename(event.src_path).lower() == "run_analysis_context.json":
+            if event.event_type in ("modified", "created", "moved"):
+                print(f"AnalysisContextHandler detected {event.event_type} in: {event.src_path}")
+                self.worker.trigger_update()
 
 class AnalysisContextWatcher(QObject):
     """
@@ -209,16 +210,13 @@ class AnalysisContextWatcher(QObject):
         self.run_dir = run_dir
         self._running = True
         self.last_triggered_time = 0
+        self._pending_timer = None
 
     def run(self):
-
         context_file_path = os.path.join(self.run_dir, "run_analysis_context.json")
-
-        watch_dir = os.path.dirname(context_file_path)
-
+        watch_dir = os.path.abspath(os.path.dirname(context_file_path))
 
         if not os.path.exists(watch_dir):
-
             return
 
         event_handler = AnalysisContextHandler(self)
@@ -226,26 +224,43 @@ class AnalysisContextWatcher(QObject):
         observer.schedule(event_handler, watch_dir, recursive=False)
         observer.start()
 
-
         try:
             while self._running:
                 time.sleep(1)
         except Exception as e:
             print(f"AnalysisContextWatcher encountered an error: {e}")
         finally:
+            if self._pending_timer:
+                self._pending_timer.cancel()
             observer.stop()
             observer.join()
             print("AnalysisContextWatcher stopped.")
 
     def trigger_update(self):
+        # Cancel any pending trailing timer
+        if self._pending_timer:
+            self._pending_timer.cancel()
 
         current_time = time.time()
+        # Emit immediately if outside debounce window
         if current_time - self.last_triggered_time > 1:
             self.last_triggered_time = current_time
             self.context_updated.emit()
 
+        # Always schedule a trailing update after 0.5s to ensure finished file writes are captured
+        def trailing_emit():
+            if self._running:
+                self.last_triggered_time = time.time()
+                self.context_updated.emit()
+
+        self._pending_timer = threading.Timer(0.5, trailing_emit)
+        self._pending_timer.daemon = True
+        self._pending_timer.start()
+
     def stop(self):
         self._running = False
+        if self._pending_timer:
+            self._pending_timer.cancel()
 
 
 
@@ -743,13 +758,16 @@ class SubjectSelectionFrame(QWidget):
                 raise ValueError("'Class' column not found in CSV. This is required for distribution analysis.")
 
 
-            self.class_names = sorted(df['Class'].unique())
+
+            self.class_names = sorted([str(x) for x in df['Class'].dropna().unique()])
+            self.parent_app.update_optimization_target_combo(self.class_names)
 
 
             self.parent_app.class_distribution_widget.setup_ui(self.class_names)
 
 
-            self.subject_class_map = df.groupby('Subject')['Class'].apply(list).to_dict()
+            raw_map = df.groupby('Subject')['Class'].apply(list).to_dict()
+            self.subject_class_map = {str(k): v for k, v in raw_map.items()}
 
 
 
@@ -759,13 +777,15 @@ class SubjectSelectionFrame(QWidget):
                 elif 'ID' in df.columns: df['Subject'] = df['ID']
                 else: raise ValueError("Subject, Participant, or ID column not found in CSV.")
 
-            subjects = natsorted(df['Subject'].unique())
+            subjects = natsorted([str(x) for x in df['Subject'].dropna().unique()])
 
             for i, subject in enumerate(subjects):
                 row = i + 1
                 self.grid_layout.addWidget(QLabel(str(subject)), row, 0)
                 button_group = QButtonGroup(self)
-                self.subject_vars[subject] = {"Train": QRadioButton(), "Valid": QRadioButton(), "Test": QRadioButton()}
+                subject_str = str(subject)
+                self.subject_vars[subject_str] = {"Train": QRadioButton(), "Valid": QRadioButton(), "Test": QRadioButton()}
+
                 button_group.addButton(self.subject_vars[subject]["Train"])
                 button_group.addButton(self.subject_vars[subject]["Valid"])
                 button_group.addButton(self.subject_vars[subject]["Test"])
@@ -996,6 +1016,31 @@ class ConfiguratorApp(QMainWindow):
         self.update_kernel_size_constraints()
 
 
+    def update_optimization_target_combo(self, class_names):
+        """Populates the optimization target dropdown with the active dataset classes."""
+        combo_tuple = self.vars.get("ga_OPTIMIZATION_TARGET_CLASS") or self.vars.get("OPTIMIZATION_TARGET_CLASS")
+        if not combo_tuple:
+            return
+        combo = combo_tuple[0]
+
+        # Block signals to prevent triggering modified hooks during update
+        combo.blockSignals(True)
+
+        current_selection = combo.currentText()
+
+        combo.clear()
+        combo.addItem("Macro Average (All Classes)", None)
+        for class_name in class_names:
+            combo.addItem(str(class_name), str(class_name))
+
+        # Restore selection if it still exists in the newly loaded dataset
+        restore_idx = combo.findText(current_selection)
+        if restore_idx != -1:
+            combo.setCurrentIndex(restore_idx)
+        else:
+            combo.setCurrentIndex(0)
+
+        combo.blockSignals(False)
 
     def start_analysis_context_watcher(self):
         """Starts the watchdog thread to monitor run_analysis_context.json."""
@@ -1005,12 +1050,16 @@ class ConfiguratorApp(QMainWindow):
         if not self.current_run_id:
             return
 
-        run_dir = os.path.join("results", self.current_run_id)
+        results_dir = "results"
+        if hasattr(self, 'vars') and 'RESULTS_DIR' in self.vars:
+            results_dir = self.vars['RESULTS_DIR'][0].text() or "results"
+        run_dir = os.path.join(results_dir, self.current_run_id)
+        if not os.path.exists(run_dir):
+            run_dir = os.path.join("results", self.current_run_id)
 
         self.analysis_watcher_thread = QThread()
         self.analysis_watcher_worker = AnalysisContextWatcher(run_dir)
         self.analysis_watcher_worker.moveToThread(self.analysis_watcher_thread)
-
 
         self.analysis_watcher_worker.context_updated.connect(self.on_analysis_context_updated)
 
@@ -1021,9 +1070,6 @@ class ConfiguratorApp(QMainWindow):
 
         self.on_analysis_context_updated()
 
-
-
-
     @pyqtSlot()
     def on_analysis_context_updated(self):
         """
@@ -1033,27 +1079,46 @@ class ConfiguratorApp(QMainWindow):
         if not self.current_run_id:
             return
 
-        context_file_path = os.path.join("results", self.current_run_id, "run_analysis_context.json")
+        results_dir = "results"
+        if hasattr(self, 'vars') and 'RESULTS_DIR' in self.vars:
+            results_dir = self.vars['RESULTS_DIR'][0].text() or "results"
+
+        context_file_path = os.path.join(results_dir, self.current_run_id, "run_analysis_context.json")
+        if not os.path.exists(context_file_path):
+            context_file_path = os.path.join("results", self.current_run_id, "run_analysis_context.json")
 
         if not os.path.exists(context_file_path):
             return
 
+        # Retry loop to handle Windows file write locks and 0-byte truncation
+        data = None
+        for _ in range(5):
+            try:
+                with open(context_file_path, 'r', encoding='utf-8') as f:
+                    content = f.read().strip()
+                    if content:
+                        data = json.loads(content)
+                        break
+            except (PermissionError, json.JSONDecodeError, OSError):
+                time.sleep(0.15)
+
+        if not data:
+            return
+
         try:
-            with open(context_file_path, 'r') as f:
-                data = json.load(f)
-
-
             hyperparams = data.get("BEST_HYPERPARAMETERS", "No hyperparameters found.")
             if self.best_individual_text.toPlainText() != hyperparams:
                 self.best_individual_text.setPlainText(hyperparams)
-
 
             summary = data.get("BEST_MODEL_SUMMARY", "No model summary found.")
             if self.model_summary_display.toPlainText() != summary:
                 self.model_summary_display.setPlainText(summary)
 
-
+            # Prefer test report; fall back to validation report if test report is empty
             report = data.get("BEST_MODEL_TEST_REPORT", {})
+            if not report:
+                report = data.get("BEST_MODEL_VALIDATION_REPORT", {})
+
             if report:
                 report_str = ""
                 headers = ["", "precision", "recall", "f1-score", "support"]
@@ -1063,10 +1128,8 @@ class ConfiguratorApp(QMainWindow):
                         report_str += f"{key:<12}{metrics.get('precision', 0.0):>12.4f}{metrics.get('recall', 0.0):>12.4f}{metrics.get('f1-score', 0.0):>12.4f}{metrics.get('support', 0):>12.0f}\n"
                 self.classification_report_display.setPlainText(report_str)
 
-
                 current_best_f1 = report.get("macro avg", {}).get("f1-score", 0.0)
                 self.best_fitness_label.setText(f"<b style='font-size: 22px; color: #2ecc71;'>{current_best_f1:.4f}</b>")
-
 
                 try:
                     initial_f1 = float(self.initial_fitness_label.text())
@@ -1076,17 +1139,19 @@ class ConfiguratorApp(QMainWindow):
                 except (ValueError, TypeError):
                     pass
 
-
+            # Prefer test confusion matrix; fall back to validation confusion matrix
             cm_data = data.get("BEST_MODEL_TEST_CONFUSION", [])
+            if not cm_data:
+                cm_data = data.get("BEST_MODEL_VALIDATION_CONFUSION", [])
+
             class_labels_str = data.get("CLASSES", "")
             class_labels = [label.strip() for label in class_labels_str.split(',')] if class_labels_str else []
 
             if cm_data and class_labels:
                 self.cm_plotter.update_plot(cm_data, class_labels)
 
-
-        except (json.JSONDecodeError, FileNotFoundError) as e:
-            print(f"Error reading or parsing context file: {e}")
+        except Exception as e:
+            print(f"Error reading or updating context file in GUI: {e}")
 
 
 
@@ -1464,6 +1529,7 @@ class ConfiguratorApp(QMainWindow):
             self.rules_display.setText("Click 'Extract Rules' to begin analysis.")
 
         self._display_existing_plots()
+        self.on_analysis_context_updated()
         self.log_text.appendPlainText(f"Successfully loaded run '{self.current_run_id}'.")
         QMessageBox.information(self, "Run Loaded", f"Successfully loaded run '{self.current_run_id}'.")
         self.retrain_button.setEnabled(True)
@@ -1965,16 +2031,18 @@ class ConfiguratorApp(QMainWindow):
             <li><b>Precision (Macro):</b> Focuses on minimizing False Positives. Choose this if the cost of a false alarm is very high.</li>
             <li><b>Recall (Macro):</b> Focuses on minimizing False Negatives. Choose this if the cost of missing a true event is very high (e.g., failing to detect a fall).</li>
             </ul>""",
+            "MAX_MODEL_SIZE_KB": "<b>Memory Limit (KB) for Edge Deployment.</b><br>Filters out candidate models during the search if their estimated memory footprint (parameters * 4 bytes) exceeds this threshold (e.g., 512 KB). Exceeded models are skipped and assigned 0 fitness.",
+            "OPTIMIZATION_TARGET_CLASS": "<b>Target Class Index for Optimization.</b><br>Leave completely blank to optimize for average (macro) performance across all classes. Enter a valid class index integer (e.g., 0, 1, or 2) to optimize the model specifically for that single class.",
             "POPULATION_SIZE": "<b>Number of unique models (architectures) in each generation.</b><br>This is a key parameter for the Neural Architecture Search (NAS). A larger population (e.g., 100-200) allows the algorithm to explore a more diverse set of solutions but will significantly increase the time it takes to complete each generation. For initial exploration, a smaller size like 50 is a good starting point.",
             "GENERATIONS": "<b>Total number of generations to run the evolution.</b><br>This defines how long the search process will run to discover and refine high-performing models. A value between 50 and 100 is typical, but depends on available computational resources.",
             "N_TRIALS_PER_EVALUATION": "<b>Number of times to train and evaluate each model.</b><br>Neural network training involves some randomness. Averaging the score over multiple trials (e.g., 3) provides a more stable and reliable fitness score, but it makes the search process much slower. A value of 1 is recommended for faster exploration.",
-            "EPOCHS_PER_TRIAL": "<b>Number of training epochs for each fitness evaluation.</b><br>An epoch is one full pass through the training data. For the architecture search, this should be a relatively small number (e.g., 25-50) to quickly identify promising models. The final, best model will be retrained for more epochs later.",
+            "EPOCHS_PER_TRIAL": "<b>Definition:</b> One epoch is when the model processes all the batches in the training phase.<br><b>Purpose:</b> Ensures that the neural network learns from the entire training dataset in an iterative manner. For this dataset, 100 is effectively no upper limit.<br><b>Value:</b> 100<br><b>References:</b> Kim et al. (2025)",
             "FITNESS_VERBOSE_LEVEL": "<b>Keras training verbosity during fitness evaluation.</b><br>Controls how much information is printed during training. 0 = silent (recommended for clean logs), 1 = progress bar, 2 = one line per epoch.",
             "MAX_CHILDREN_PER_GENERATION_FACTOR": "<b>Determines the pool of new models created each generation.</b><br>This value multiplied by the Population Size equals the number of new 'child' models created through crossover and mutation. A value of 1.0 or 1.5 ensures a healthy influx of new genetic material.",
             "CROSSOVER_PROBABILITY": "<b>Chance that two 'parent' models will combine to create new 'child' models.</b><br>Crossover is the primary way the algorithm combines good traits from different successful models. High values (e.g., 0.7-0.9) encourage the exploitation of successful traits.",
             "MUTATION_PROBABILITY": "<b>Chance for a random change in a new child model's architecture or hyperparameters.</b><br>Mutation is crucial for exploration and preventing the search from getting stuck on a suboptimal solution. A moderate value (e.g., 0.2-0.5) is often effective for introducing novelty.",
-            "PATIENCE_EARLY_STOPPING": "<b>Number of generations without fitness improvement before stopping the GA.</b><br>Prevents wasting computational resources if the search has converged and is no longer finding better models. A patience of 5-10 generations is a reasonable value.",
-            "BATCH_SIZES_OPTIONS": "<b>List of possible batch sizes for the GA to choose from.</b><br>The batch size is the number of data windows processed before updating the model's weights. Batching improves computational efficiency. Common values are powers of 2, like 32, 64, or 128.",
+            "PATIENCE_EARLY_STOPPING": "<b>Definition:</b> If the Cross-Entry loss does not decrease between a set number of epochs, training was terminated. The models is saved at the point of the last Cross-Entropy loss decrease.<br><b>Purpose:</b> Prevents overfitting and improves generalization to unseen data.<br><b>Value:</b> 10<br><b>References:</b> Lu et al. (2020)",
+            "BATCH_SIZES_OPTIONS": "<b>Definition:</b> Number of windows that are processed together<br><b>Purpose:</b> Improves computational efficiency in the training phase.<br><b>Value:</b> 916<br><b>References:</b> (Avilés-Cruz et al., 2019) (Lin et al., 2020b) (Mekruksavanich et al., 2023) (Géron, 2022)",
             "DEV_RATIO": "<b>Proportion of training data for rapid evaluation.</b><br>This is a crucial performance parameter for large datasets. It specifies the fraction of the total training data that will be used to train each candidate model during the architecture search. For example, a value of 0.1 means each model is trained on only a random 10% of the training data, and the other 90% is ignored for that evaluation.",
 
 
@@ -1993,29 +2061,35 @@ class ConfiguratorApp(QMainWindow):
             "N_MLP_BLOCKS": "<b>Number of available Dense (MLP) blocks in the network head.</b><br>These are the final classification layers of the network that make a prediction based on the features extracted by the earlier layers. The GA will determine the optimal number and size of these layers.",
             "N_LSTM_BLOCKS": "<b>Number of available LSTM blocks.</b><br>Recurrent Neural Networks like GRU and LSTM are specifically designed to capture temporal dependencies and retain memory of past information in sequential data, making them powerful for time-series analysis.",
 
-            "conv_block_bounds_filters": "<b>Range for the number of filters in a Conv layer.</b><br>This controls the model's width and feature extraction capacity. More filters allow the model to learn a richer set of features but increase memory size and risk of overfitting. A wide range like [16, 128] gives the GA flexibility.",
-            "conv_block_bounds_kernel_size": "<b>Range for the size (length) of the convolution kernel.</b><br>This determines the feature extraction's receptive field. Small filter sizes (e.g., 3-8) are often effective for capturing high-frequency details in sensor data. A range like [3, 15] is a good search space.",
-            "conv_block_bounds_activation": "<b>Search space for the activation function.</b><br>Activation functions like ReLU, Tanh, and Sigmoid enable the network to learn complex, non-linear patterns. ReLU is often the best default choice due to its efficiency and effectiveness.",
-            "conv_block_bounds_padding": "<b>Allow 'same' or 'valid' padding.</b><br>Padding preserves the sequence length through convolutional layers, preventing information loss at the edges of the data windows. 'Same' padding is generally recommended to maintain consistency.",
-            "conv_block_bounds_strides": "<b>Range for the convolution stride.</b><br>A stride of 1 moves the filter one step at a time. A stride of 2 reduces memory and computation by downsampling the data. Allowing the GA to choose between 1 and 2 is a key strategy for creating memory-efficient models.",
+            "conv_block_bounds_filters": "<b>Definition:</b> Number of filters in a convolutional layer<br><b>Purpose:</b> Controls model depth and complexity. More filters increase complexity and extract additional features. Related to width of the search space.<br><b>Value:</b> 1~500<br><b>References:</b> (Hellmers et al., 2023) (Mekruksavanich et al., 2023) (Napieralski et al., 2022) (Lu et al., 2020) (Liberis et al., 2021)",
+            "conv_block_bounds_kernel_size": "<b>Definition:</b> Size of the filters in a convolutional layer<br><b>Purpose:</b> Determines feature extraction's receptive field. Related to temporal resolution of search space.<br><b>Value:</b> 1 ~ 8<br><b>References:</b> (Hellmers et al., 2023) (Mekruksavanich et al., 2023) (Napieralski et al., 2022) (Lu et al., 2020) (Liberis et al., 2021)",
+            "conv_block_bounds_activation": "<b>Definition:</b> Applied to the output of a neuron. Rectified Linear Unit function, hyperbolic tangent, and sigmoid activation functions.<br><b>Purpose:</b> Enables non-linear learning<br><b>Value:</b> ReLU, Tanh, Sigmoid<br><b>References:</b> (Avilés-Cruz et al., 2019) (Lin et al., 2020b) (Bangaru et al., 2021)",
+            "conv_block_bounds_padding": "<b>Definition:</b> Number of zero value time steps added to each side of the input data. Applied to input data before convolution.<br><b>Purpose:</b> Preserves spatial dimensions and prevents information loss at the edges of windows to increase performance.<br><b>Value:</b> Yes, no<br><b>References:</b> Li et al. (2022)",
+            "conv_block_bounds_strides": "<b>Definition:</b> Number of samples the filter omits during input convolution<br><b>Purpose:</b> Reduced memory utilization and increased inference computation<br><b>Value:</b> 1,2<br><b>References:</b> (Mekruksavanich et al., 2023) (Liberis et al., 2021)",
             "conv_block_bounds_use_bn": "<b>Allow the GA to add Batch Normalization.</b><br>Batch Normalization is a powerful technique that stabilizes and accelerates the training process, often leading to better performance. It is highly recommended to allow the GA to use it.",
-            "conv_block_bounds_use_pool": "<b>Allow the GA to add a Pooling layer.</b><br>Pooling layers (Max or Average) are crucial for creating memory-efficient models. They reduce the data's dimensionality, making the model faster while forcing it to learn the most important features.",
-            "conv_block_bounds_pool_type": "<b>Type of pooling if used.</b><br>Max pooling captures the most prominent feature in a region, which is often good for discriminative tasks. Average pooling provides a smoother representation. Allowing the GA to choose is a good strategy.",
+            "conv_block_bounds_use_pool": "<b>Definition:</b> Down sampling operation to reduce spatial dimensions of an input data by returning the maximum or average of the arrays of input data.<br><b>Purpose:</b> Reduces computation and extracts features at different scales. Improves memory efficiency.<br><b>Value:</b> Pool length: 2, 4,8,16<br>Max or Average<br><b>References:</b> (Mekruksavanich et al., 2023) (Avilés-Cruz et al., 2019) (Lu et al., 2020)",
+            "conv_block_bounds_pool_type": "<b>Definition:</b> Down sampling operation to reduce spatial dimensions of an input data by returning the maximum or average of the arrays of input data.<br><b>Purpose:</b> Reduces computation and extracts features at different scales. Improves memory efficiency.<br><b>Value:</b> Pool length: 2, 4,8,16<br>Max or Average<br><b>References:</b> (Mekruksavanich et al., 2023) (Avilés-Cruz et al., 2019) (Lu et al., 2020)",
 
             "post_conv_bounds_global_pooling": "<b>Allow Global Pooling to flatten feature maps.</b><br>This is an alternative to a simple Flatten layer that significantly reduces the number of parameters in the model, which helps prevent overfitting and reduces memory size.",
-            "post_conv_bounds_use_dropout": "<b>Allow a Dropout layer after flattening.</b><br>Dropout is a regularization technique that prevents overfitting by randomly ignoring a fraction of neurons during training. A common range for the dropout rate is 0.2-0.5.",
-            "post_conv_bounds_dropout_rate": "<b>Range for the dropout rate.</b><br>This is the fraction of units to drop. A range from 0.1 to 0.5 is standard. A higher value means stronger regularization.",
+            "post_conv_bounds_use_dropout": "<b>Definition:</b> Temporarily ignoring neurons (excluding output neurons) during training for distribution of weighting.<br><b>Purpose:</b> -<br><b>Value:</b> P = 0.2~0.3 (GRU)<br>P = 0.4~0.5 (CNN)<br><b>References:</b> (Mekruksavanich et al., 2023) (Napieralski et al., 2022) (Li et al., 2022) (Géron, 2022)",
+            "post_conv_bounds_dropout_rate": "<b>Definition:</b> Temporarily ignoring neurons (excluding output neurons) during training for distribution of weighting.<br><b>Purpose:</b> -<br><b>Value:</b> P = 0.2~0.3 (GRU)<br>P = 0.4~0.5 (CNN)<br><b>References:</b> (Mekruksavanich et al., 2023) (Napieralski et al., 2022) (Li et al., 2022) (Géron, 2022)",
 
-            "mlp_block_bounds_units": "<b>Range for the number of neurons in a Dense (MLP) layer.</b><br>This controls the capacity of the final classification part of the model. More neurons can learn more complex decision boundaries but increase memory requirements. A range like [32, 512] is a good starting point.",
-            "mlp_block_bounds_activation": "<b>Search space for the MLP activation function.</b><br>Enables non-linear learning in the classification head. For binary classification, the final output layer typically uses a 'Sigmoid' function to produce a probability.",
-            "mlp_block_bounds_use_dropout": "<b>Allow a Dropout layer in the MLP block.</b><br>Applying dropout in the dense layers is another effective way to combat overfitting.",
-            "mlp_block_bounds_dropout_rate": "<b>Range for the MLP dropout rate.</b><br>A fraction of units to drop in the dense layers, typically in the range of 0.1 to 0.5.",
+            "mlp_block_bounds_units": "<b>Definition:</b> Connects neurons from the previous layer to the current layer.<br><b>Purpose:</b> More neurons increase model complexity and memory requirement<br><b>Value:</b> 3~1024<br><b>References:</b> (Lin et al., 2020b) (Hellmers et al., 2023) (Mekruksavanich et al., 2023) (Napieralski et al., 2022) (Li et al., 2022)",
+            "mlp_block_bounds_activation": "<b>Definition:</b> Applied to the output of a neuron. Rectified Linear Unit function, hyperbolic tangent, and sigmoid activation functions.<br><b>Purpose:</b> Enables non-linear learning<br><b>Value:</b> ReLU, Tanh, Sigmoid<br><b>References:</b> (Avilés-Cruz et al., 2019) (Lin et al., 2020b) (Bangaru et al., 2021)",
+            "mlp_block_bounds_use_dropout": "<b>Definition:</b> Temporarily ignoring neurons (excluding output neurons) during training for distribution of weighting.<br><b>Purpose:</b> -<br><b>Value:</b> P = 0.2~0.3 (GRU)<br>P = 0.4~0.5 (CNN)<br><b>References:</b> (Mekruksavanich et al., 2023) (Napieralski et al., 2022) (Li et al., 2022) (Géron, 2022)",
+            "mlp_block_bounds_dropout_rate": "<b>Definition:</b> Temporarily ignoring neurons (excluding output neurons) during training for distribution of weighting.<br><b>Purpose:</b> -<br><b>Value:</b> P = 0.2~0.3 (GRU)<br>P = 0.4~0.5 (CNN)<br><b>References:</b> (Mekruksavanich et al., 2023) (Napieralski et al., 2022) (Li et al., 2022) (Géron, 2022)",
 
-            "network_params_bounds_l1_reg": "<b>Range for Lasso (L1) Regularization strength.</b><br>L1 regularization adds a penalty that encourages sparsity (pushing some weights to exactly zero). This is a form of train-time pruning that can lead to smaller, more efficient models.",
-            "network_params_bounds_learning_rate": "<b>Range for the optimizer's learning rate.</b><br>This is one of the most critical hyperparameters. It controls how much the model's weights are updated during training. A range from 0.0001 to 0.01 allows the search to find a good balance between fast convergence and stability.",
+            "network_params_bounds_l1_reg": "<b>Definition:</b> Adds a penalty term to the Cross-Entropy loss function. Encouraging sparsity in the weights of the dense layers.<br><b>Purpose:</b> -<br><b>Value:</b> 10-5 ~ 10-3<br><b>References:</b> Kim (2020)",
+            "network_params_bounds_learning_rate": "<b>Definition:</b> Starting magnitude for the optimization step of the stochastic gradient descent algorithm which influences convergence speed.<br><b>Purpose:</b> -<br><b>Value:</b> 0.000001~0.01<br><b>References:</b> (Avilés-Cruz et al., 2019) (Hellmers et al., 2023) (Lin et al., 2020b) (Choi et al., 2022) (Passos et al., 2022)",
 
-            "lstm_block_bounds_units": "<b>Range for the number of units in a GRU/LSTM layer.</b><br>This determines the dimensionality of the output space and the memory capacity of the recurrent layer. A common range for this type of task is 30-256.",
-            "lstm_block_bounds_recurrent_dropout": "<b>Range for dropout on the recurrent connections.</b><br>This is a specific type of dropout for recurrent layers that helps prevent overfitting on sequential data by adding noise to the cell's internal state.",
+            "lstm_block_bounds_units": "<b>Definition:</b> Dimensionality of the learned representation influences the model's ability to capture and learn patterns in sequential data<br><b>Purpose:</b> Determines the dimensionality of the output space<br><b>Value:</b> 30~256<br><b>References:</b> (Hellmers et al., 2023) (Lu et al., 2020)",
+            "lstm_block_bounds_activation": "<b>Definition:</b> Applied to the output of a neuron. Rectified Linear Unit function, hyperbolic tangent, and sigmoid activation functions.<br><b>Purpose:</b> Enables non-linear learning<br><b>Value:</b> ReLU, Tanh, Sigmoid<br><b>References:</b> (Avilés-Cruz et al., 2019) (Lin et al., 2020b) (Bangaru et al., 2021)",
+            "lstm_block_bounds_recurrent_dropout": "<b>Definition:</b> Temporarily ignoring neurons (excluding output neurons) during training for distribution of weighting.<br><b>Purpose:</b> -<br><b>Value:</b> P = 0.2~0.3 (GRU)<br>P = 0.4~0.5 (CNN)<br><b>References:</b> (Mekruksavanich et al., 2023) (Napieralski et al., 2022) (Li et al., 2022) (Géron, 2022)",
+            "lstm_block_bounds_use_dropout": "<b>Definition:</b> Temporarily ignoring neurons (excluding output neurons) during training for distribution of weighting.<br><b>Purpose:</b> -<br><b>Value:</b> P = 0.2~0.3 (GRU)<br>P = 0.4~0.5 (CNN)<br><b>References:</b> (Mekruksavanich et al., 2023) (Napieralski et al., 2022) (Li et al., 2022) (Géron, 2022)",
+            "lstm_block_bounds_dropout_rate": "<b>Definition:</b> Temporarily ignoring neurons (excluding output neurons) during training for distribution of weighting.<br><b>Purpose:</b> -<br><b>Value:</b> P = 0.2~0.3 (GRU)<br>P = 0.4~0.5 (CNN)<br><b>References:</b> (Mekruksavanich et al., 2023) (Napieralski et al., 2022) (Li et al., 2022) (Géron, 2022)",
+
+            "OPTIMIZER": "<b>Definition:</b> Adaptive Moment Estimation (Adam) is an extension of stochastic gradient descent. It is selected due to its good convergence and speed quality<br><b>Purpose:</b> Tunes the parameters (weights and biases) of the neural network<br><b>Value:</b> Adam<br><b>References:</b> (Géron, 2022) (Passos et al., 2022) (Mekruksavanich et al., 2023)",
+            "optimizer": "<b>Definition:</b> Adaptive Moment Estimation (Adam) is an extension of stochastic gradient descent. It is selected due to its good convergence and speed quality<br><b>Purpose:</b> Tunes the parameters (weights and biases) of the neural network<br><b>Value:</b> Adam<br><b>References:</b> (Géron, 2022) (Passos et al., 2022) (Mekruksavanich et al., 2023)",
 
 
 
@@ -2070,6 +2144,9 @@ class ConfiguratorApp(QMainWindow):
         self.ga_worker.output.connect(self.update_log_text)
 
         self.ga_thread.start()
+        self.start_plotting_worker()
+        self.start_analysis_context_watcher()
+        self.on_analysis_context_updated()
 
 
     def reset_monitoring_ui(self):
@@ -2354,13 +2431,10 @@ class ConfiguratorApp(QMainWindow):
         help_texts = self.get_help_texts()
         help_text = help_texts.get(unique_key, help_texts.get(key))
 
-
-
-
-
+        # 1. OPTIMIZATION_METRIC: Radio Button Grid
         if key == "OPTIMIZATION_METRIC":
             container = QWidget()
-            layout = QHBoxLayout(container)
+            layout = QGridLayout(container)
             layout.setContentsMargins(0, 0, 0, 0)
 
             rb_accuracy = QRadioButton("Accuracy")
@@ -2368,26 +2442,47 @@ class ConfiguratorApp(QMainWindow):
             rb_precision = QRadioButton("Precision (Macro)")
             rb_recall = QRadioButton("Recall (Macro)")
 
+            # Per-class options
+            rb_f1_pc = QRadioButton("F1-Score (Per-Class)")
+            rb_precision_pc = QRadioButton("Precision (Per-Class)")
+            rb_recall_pc = QRadioButton("Recall (Per-Class)")
 
             button_group = QButtonGroup(container)
             button_group.addButton(rb_accuracy)
             button_group.addButton(rb_f1)
             button_group.addButton(rb_precision)
             button_group.addButton(rb_recall)
+            button_group.addButton(rb_f1_pc)
+            button_group.addButton(rb_precision_pc)
+            button_group.addButton(rb_recall_pc)
 
-
-            layout.addWidget(rb_accuracy)
-            layout.addWidget(rb_f1)
-            layout.addWidget(rb_precision)
-            layout.addWidget(rb_recall)
-
-            layout.addStretch()
+            layout.addWidget(rb_accuracy, 0, 0)
+            layout.addWidget(rb_f1, 0, 1)
+            layout.addWidget(rb_precision, 0, 2)
+            layout.addWidget(rb_recall, 0, 3)
+            layout.addWidget(rb_f1_pc, 1, 0)
+            layout.addWidget(rb_precision_pc, 1, 1)
+            layout.addWidget(rb_recall_pc, 1, 2)
 
             widget_container = container
+            self.vars[unique_key] = ((rb_accuracy, rb_f1, rb_precision, rb_recall, rb_f1_pc, rb_precision_pc, rb_recall_pc), section_name)
 
-            self.vars[unique_key] = ((rb_accuracy, rb_f1, rb_precision, rb_recall), section_name)
+        # 2. OPTIMIZATION_TARGET_CLASS: QComboBox dropdown
+        elif key == "OPTIMIZATION_TARGET_CLASS":
+            combo = QComboBox()
+            combo.addItem("Macro Average (All Classes)", None)
+
+            if value is not None:
+                combo.addItem(str(value), str(value))
+                combo.setCurrentIndex(1)
+            else:
+                combo.setCurrentIndex(0)
+
+            widget_container = combo
+            self.vars[unique_key] = (combo, section_name)
+
+        # 3. OPTIONS: EditableListWidget (Must evaluate before generic list checks!)
         elif key.endswith("_OPTIONS"):
-
             item_type = str
             if value and isinstance(value[0], int):
                 item_type = int
@@ -2395,20 +2490,14 @@ class ConfiguratorApp(QMainWindow):
                 item_type = float
 
             list_widget = EditableListWidget(initial_items=value, item_type=item_type)
-
-
-
             widget_container = list_widget
-
             self.vars[unique_key] = (list_widget, section_name)
 
-
-
+        # 4. Activation Map Checkboxes
         elif key == "activation":
-
             container = QWidget()
             layout = QHBoxLayout(container)
-            layout.setContentsMargins(0,0,0,0)
+            layout.setContentsMargins(0, 0, 0, 0)
             all_activations = self.config_data.get("mappings", {}).get("ACTIVATION_MAP", [])
             checkboxes = []
             for act_name in all_activations:
@@ -2422,7 +2511,7 @@ class ConfiguratorApp(QMainWindow):
             widget_container = container
             self.vars[unique_key] = (checkboxes, section_name)
 
-
+        # 5. Padding Options
         elif key == "padding":
             container = QHBoxLayout()
             rb_valid = QRadioButton("Valid Only")
@@ -2430,20 +2519,21 @@ class ConfiguratorApp(QMainWindow):
             rb_both = QRadioButton("Both")
 
             button_group = QButtonGroup(container)
-            button_group.addButton(rb_valid); button_group.addButton(rb_same); button_group.addButton(rb_both)
-
+            button_group.addButton(rb_valid)
+            button_group.addButton(rb_same)
+            button_group.addButton(rb_both)
 
             if value == [0, 0]: rb_valid.setChecked(True)
             elif value == [1, 1]: rb_same.setChecked(True)
             else: rb_both.setChecked(True)
 
-            container.addWidget(rb_valid); container.addWidget(rb_same); container.addWidget(rb_both)
+            container.addWidget(rb_valid)
+            container.addWidget(rb_same)
+            container.addWidget(rb_both)
             widget_container = container
             self.vars[unique_key] = ((rb_valid, rb_same, rb_both), section_name)
 
-
-
-
+        # 6. Pooling Type Options
         elif key == "pool_type":
             container = QHBoxLayout()
             rb_max = QRadioButton("Max Only")
@@ -2451,21 +2541,21 @@ class ConfiguratorApp(QMainWindow):
             rb_both = QRadioButton("Both")
 
             button_group = QButtonGroup(container)
-            button_group.addButton(rb_max); button_group.addButton(rb_avg); button_group.addButton(rb_both)
-
+            button_group.addButton(rb_max)
+            button_group.addButton(rb_avg)
+            button_group.addButton(rb_both)
 
             if value == [0, 0]: rb_max.setChecked(True)
             elif value == [1, 1]: rb_avg.setChecked(True)
             else: rb_both.setChecked(True)
 
-            container.addWidget(rb_max); container.addWidget(rb_avg); container.addWidget(rb_both)
+            container.addWidget(rb_max)
+            container.addWidget(rb_avg)
+            container.addWidget(rb_both)
             widget_container = container
             self.vars[unique_key] = ((rb_max, rb_avg, rb_both), section_name)
 
-
-
-
-
+        # 7. Boolean-like Lists [0, 1]
         elif key not in ['pool_type', 'padding'] and isinstance(value, list) and value == [0, 1]:
             container = QHBoxLayout()
             rb_yes = QRadioButton("Yes")
@@ -2476,48 +2566,67 @@ class ConfiguratorApp(QMainWindow):
             else:
                 rb_no.setChecked(True)
 
-
             button_group = QButtonGroup(container)
             button_group.addButton(rb_yes)
             button_group.addButton(rb_no)
-
 
             container.addWidget(rb_yes)
             container.addWidget(rb_no)
             widget_container = container
             self.vars[unique_key] = ((rb_yes, rb_no), section_name)
 
+        # 8. Integer Range lists (e.g. [16, 128])
         elif isinstance(value, list) and all(isinstance(i, int) for i in value):
             container = QHBoxLayout()
-            min_box = QSpinBox(); min_box.setRange(0, 2048); min_box.setValue(value[0])
-            max_box = QSpinBox(); max_box.setRange(0, 2048); max_box.setValue(value[1])
-            container.addWidget(QLabel("Min:")); container.addWidget(min_box)
-            container.addWidget(QLabel("Max:")); container.addWidget(max_box)
+            min_box = QSpinBox()
+            min_box.setRange(0, 2048)
+            min_box.setValue(value[0])
+            max_box = QSpinBox()
+            max_box.setRange(0, 2048)
+            max_box.setValue(value[1])
+            container.addWidget(QLabel("Min:"))
+            container.addWidget(min_box)
+            container.addWidget(QLabel("Max:"))
+            container.addWidget(max_box)
             widget_container = container
             self.vars[unique_key] = ((min_box, max_box), section_name)
 
+        # 9. Float Range lists (e.g. [0.0001, 0.01])
         elif isinstance(value, list) and any(isinstance(i, float) for i in value):
             container = QHBoxLayout()
-            min_box = QDoubleSpinBox(); min_box.setRange(0.0, 1.0); min_box.setDecimals(5); min_box.setSingleStep(0.01); min_box.setValue(value[0])
-            max_box = QDoubleSpinBox(); max_box.setRange(0.0, 10.0); max_box.setDecimals(5); max_box.setSingleStep(0.01); max_box.setValue(value[1])
-            container.addWidget(QLabel("Min:")); container.addWidget(min_box)
-            container.addWidget(QLabel("Max:")); container.addWidget(max_box)
+            min_box = QDoubleSpinBox()
+            min_box.setRange(0.0, 1.0)
+            min_box.setDecimals(5)
+            min_box.setSingleStep(0.01)
+            min_box.setValue(value[0])
+            max_box = QDoubleSpinBox()
+            max_box.setRange(0.0, 10.0)
+            max_box.setDecimals(5)
+            max_box.setSingleStep(0.01)
+            max_box.setValue(value[1])
+            container.addWidget(QLabel("Min:"))
+            container.addWidget(min_box)
+            container.addWidget(QLabel("Max:"))
+            container.addWidget(max_box)
             widget_container = container
             self.vars[unique_key] = ((min_box, max_box), section_name)
 
+        # 10. Standalone Integers
         elif isinstance(value, int):
-            spin_box = QSpinBox(); spin_box.setRange(0, 100000); spin_box.setValue(value)
+            spin_box = QSpinBox()
+            spin_box.setRange(0, 100000)
+            spin_box.setValue(value)
             widget_container = spin_box
             self.vars[unique_key] = (widget_container, section_name)
 
+        # 11. Standalone Strings or Fallbacks
         if widget_container is None:
             value_str = ", ".join(map(str, value)) if isinstance(value, list) else str(value)
             widget_container = QLineEdit(value_str)
             self.vars[unique_key] = (widget_container, section_name)
 
-
+        # Lay out container
         final_layout = QHBoxLayout()
-
         if isinstance(widget_container, QLayout):
             final_layout.addLayout(widget_container)
         else:
@@ -2624,6 +2733,8 @@ class ConfiguratorApp(QMainWindow):
                     "lstm": True
                 },
                 "OPTIMIZATION_METRIC": "f1_macro",
+                "OPTIMIZATION_TARGET_CLASS": None,  # <--- ADD THIS
+                "MAX_MODEL_SIZE_KB": 512,           # <--- ADD THIS
                 "POPULATION_SIZE": 50,
                 "GENERATIONS": 50,
                 "N_TRIALS_PER_EVALUATION": 1,
@@ -2677,9 +2788,7 @@ class ConfiguratorApp(QMainWindow):
         Refreshes all GUI input fields based on the currently loaded config_data.
         This version is updated to handle all new rich widget types.
         """
-
         for key, (widget, section_name) in self.vars.items():
-
             original_key = key
             bounds_dict_name = None
             value = None
@@ -2689,18 +2798,15 @@ class ConfiguratorApp(QMainWindow):
                     original_key = key.replace(name + "_", "", 1)
                     break
 
-
             if bounds_dict_name:
                 value = self.config_data.get(section_name, {}).get(bounds_dict_name, {}).get(original_key)
             else:
                 value = self.config_data.get(section_name, {}).get(original_key)
 
-            if value is None:
+            # Modified check: Allow OPTIMIZATION_TARGET_CLASS to skip the None check safely
+            if value is None and key != "OPTIMIZATION_TARGET_CLASS":
                 print(f"Warning: Could not find config value for key '{key}'. Skipping refresh for this widget.")
                 continue
-
-
-
 
             if isinstance(widget, list) and all(isinstance(w, QCheckBox) for w in widget):
                 min_idx, max_idx = value
@@ -2711,32 +2817,30 @@ class ConfiguratorApp(QMainWindow):
 
             elif isinstance(widget, tuple):
                 if key == "OPTIMIZATION_METRIC":
-                    rb_accuracy, rb_f1, rb_precision, rb_recall = widget #,rb_auc
+                    # Unpack all 7 macro + per-class option buttons
+                    rb_accuracy, rb_f1, rb_precision, rb_recall, rb_f1_pc, rb_precision_pc, rb_recall_pc = widget
                     if value == "accuracy": rb_accuracy.setChecked(True)
                     elif value == "f1_macro": rb_f1.setChecked(True)
                     elif value == "precision_macro": rb_precision.setChecked(True)
                     elif value == "recall_macro": rb_recall.setChecked(True)
-
+                    elif value == "f1": rb_f1_pc.setChecked(True)
+                    elif value == "precision": rb_precision_pc.setChecked(True)
+                    elif value == "recall": rb_recall_pc.setChecked(True)
                     else: rb_f1.setChecked(True)
-
 
                 elif all(isinstance(w, QSpinBox) for w in widget):
                     widget[0].setValue(value[0])
                     widget[1].setValue(value[1])
 
-
                 elif all(isinstance(w, QDoubleSpinBox) for w in widget):
                     widget[0].setValue(value[0])
                     widget[1].setValue(value[1])
 
-
                 elif len(widget) == 2 and all(isinstance(w, QRadioButton) for w in widget):
-
                     if value == [0, 1]:
                         widget[0].setChecked(True)
                     else:
                         widget[1].setChecked(True)
-
 
                 elif len(widget) == 3 and all(isinstance(w, QRadioButton) for w in widget):
                     if value == [0, 0]:
@@ -2746,32 +2850,35 @@ class ConfiguratorApp(QMainWindow):
                     else:
                         widget[2].setChecked(True)
 
-
             elif isinstance(widget, QSpinBox):
                 widget.setValue(value)
 
+            # --- ADDED: Load target class into dynamic dropdown ---
+            elif isinstance(widget, QComboBox):
+                if key == "OPTIMIZATION_TARGET_CLASS":
+                    widget.blockSignals(True)
+                    if value is not None:
+                        idx = widget.findText(str(value))
+                        if idx == -1:
+                            widget.addItem(str(value), str(value))
+                            idx = widget.findText(str(value))
+                        widget.setCurrentIndex(idx)
+                    else:
+                        widget.setCurrentIndex(0)
+                    widget.blockSignals(False)
 
             elif isinstance(widget, QLineEdit):
                 value_str = ", ".join(map(str, value)) if isinstance(value, list) else str(value)
                 widget.setText(value_str)
-
-
-
 
         active_streams = self.config_data.get('ga', {}).get('ACTIVE_STREAMS', {})
         self.stream_1d_cnn_cb.setChecked(active_streams.get("cnn_1d", False))
         self.stream_2d_cnn_cb.setChecked(active_streams.get("cnn_2d", False))
         self.stream_lstm_cb.setChecked(active_streams.get("lstm", False))
 
-
-
         self.subject_selection_frame.load_subjects()
-
-
         self.config_file_path_entry.setText(self.config_path)
         self.update_kernel_size_constraints()
-
-
 
     def load_config(self):
         """
@@ -3061,10 +3168,8 @@ class ConfiguratorApp(QMainWindow):
         import copy
         temp_config = copy.deepcopy(self.config_data)
 
-
         for key, (widget, section_name) in self.vars.items():
             try:
-
                 original_key = key
                 bounds_dict_name = None
                 for name in ["conv_block_bounds", "post_conv_bounds", "mlp_block_bounds", "network_params_bounds"]:
@@ -3072,9 +3177,6 @@ class ConfiguratorApp(QMainWindow):
                         bounds_dict_name = name
                         original_key = key.replace(name + "_", "", 1)
                         break
-
-
-
 
                 if isinstance(widget, list) and all(isinstance(w, QCheckBox) for w in widget):
                     checked_indices = [i for i, checkbox in enumerate(widget) if checkbox.isChecked()]
@@ -3088,40 +3190,33 @@ class ConfiguratorApp(QMainWindow):
 
                 elif isinstance(widget, tuple):
                     if key == "OPTIMIZATION_METRIC":
-                        rb_accuracy, rb_f1, rb_precision, rb_recall = widget#, rb_auc
+                        # Unpack 7 radio buttons for macro and per-class metrics
+                        rb_accuracy, rb_f1, rb_precision, rb_recall, rb_f1_pc, rb_precision_pc, rb_recall_pc = widget
                         if rb_accuracy.isChecked(): value = "accuracy"
                         elif rb_f1.isChecked(): value = "f1_macro"
                         elif rb_precision.isChecked(): value = "precision_macro"
                         elif rb_recall.isChecked(): value = "recall_macro"
-
+                        elif rb_f1_pc.isChecked(): value = "f1"
+                        elif rb_precision_pc.isChecked(): value = "precision"
+                        elif rb_recall_pc.isChecked(): value = "recall"
                         else: value = "f1_macro"
-
 
                     elif all(isinstance(w, QSpinBox) for w in widget):
                         min_val, max_val = widget[0].value(), widget[1].value()
-
                         if min_val > max_val:
                             QMessageBox.critical(self, "Invalid Input", f"Error in '{key}': Minimum value ({min_val}) cannot be greater than the maximum value ({max_val}).")
                             return False
-
                         value = [min_val, max_val]
-
 
                     elif all(isinstance(w, QDoubleSpinBox) for w in widget):
                         min_val, max_val = widget[0].value(), widget[1].value()
-
                         if min_val > max_val:
                             QMessageBox.critical(self, "Invalid Input", f"Error in '{key}': Minimum value ({min_val}) cannot be greater than the maximum value ({max_val}).")
                             return False
-
                         value = [min_val, max_val]
 
-
                     elif len(widget) == 2 and all(isinstance(w, QRadioButton) for w in widget):
-
-
                         value = [0, 1] if widget[0].isChecked() else [0, 0]
-
 
                     elif len(widget) == 3 and all(isinstance(w, QRadioButton) for w in widget):
                         if widget[0].isChecked():
@@ -3133,10 +3228,13 @@ class ConfiguratorApp(QMainWindow):
                     else:
                          raise TypeError(f"Unhandled tuple widget type for key '{key}'")
 
-
                 elif isinstance(widget, QSpinBox):
                     value = widget.value()
 
+                # --- ADDED: Handle dropdown target class ---
+                elif isinstance(widget, QComboBox):
+                    if key == "OPTIMIZATION_TARGET_CLASS":
+                        value = widget.currentData()  # Retrieves string label or None
 
                 elif isinstance(widget, QLineEdit):
                     value_str = widget.text().strip()
@@ -3145,7 +3243,6 @@ class ConfiguratorApp(QMainWindow):
                         value = float(value_str)
                     elif isinstance(original_value, list):
                         if not value_str: value = []
-
                         elif original_value and isinstance(original_value[0], int):
                             value = [int(x.strip()) for x in value_str.split(',') if x.strip()]
                         elif original_value and isinstance(original_value[0], float):
@@ -3157,8 +3254,6 @@ class ConfiguratorApp(QMainWindow):
                 else:
                     raise TypeError(f"Unhandled widget type: {type(widget).__name__} for key '{key}'")
 
-
-
                 if bounds_dict_name:
                     temp_config[section_name][bounds_dict_name][original_key] = value
                 else:
@@ -3167,7 +3262,6 @@ class ConfiguratorApp(QMainWindow):
             except (ValueError, IndexError, TypeError) as e:
                 QMessageBox.critical(self, "Invalid Input", f"Could not process value for '{key}'. Please check the input.\n\nError: {e}")
                 return False
-
 
         train_s, valid_s, test_s = self.subject_selection_frame.get_subject_splits()
         temp_config['general']['TRAIN_SUBJECTS'] = [str(s) for s in train_s]
@@ -3179,7 +3273,6 @@ class ConfiguratorApp(QMainWindow):
             "cnn_2d": self.stream_2d_cnn_cb.isChecked(),
             "lstm": self.stream_lstm_cb.isChecked()
         }
-
 
         try:
             directory = os.path.dirname(path_to_save)
@@ -3196,8 +3289,6 @@ class ConfiguratorApp(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to save config to '{path_to_save}':\n{e}")
             return False
-        return True
-
 
     def save_config_as(self):
         """Saves the current GUI settings to a JSON file chosen by the user."""
@@ -3221,6 +3312,8 @@ class ConfiguratorApp(QMainWindow):
 
 
         self._create_widget_for_key(layout, "ga", "OPTIMIZATION_METRIC")
+        self._create_widget_for_key(layout, "ga", "OPTIMIZATION_TARGET_CLASS") # <--- ADD THIS
+        self._create_widget_for_key(layout, "ga", "MAX_MODEL_SIZE_KB")          # <--- ADD THIS
         self._create_widget_for_key(layout, "ga", "POPULATION_SIZE")
         self.vars['POPULATION_SIZE'][0].setMinimum(10)
         self._create_widget_for_key(layout, "ga", "GENERATIONS")
@@ -3422,6 +3515,7 @@ class ConfiguratorApp(QMainWindow):
             self.retrain_button.setEnabled(True)
             self.extract_rules_button.setEnabled(True)
             self.generate_rules_button.setEnabled(True)
+            self.on_analysis_context_updated()
 
         if self.plotting_thread and self.plotting_thread.isRunning():
             self.plotting_worker.stop()

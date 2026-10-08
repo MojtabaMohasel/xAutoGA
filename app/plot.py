@@ -15,6 +15,31 @@ from data_loader import load_individual_generations, get_num_classes_from_genera
 
 
 def compute_counts_and_categories(all_generations_data):
+    """
+    Computes per-generation frequency counts for each categorical or discretized gene value.
+
+    Input:
+        all_generations_data (np.ndarray): 2D array of shape (num_generations, pop_size)
+        containing gene values across all individuals and generations. May contain np.nan
+        for conditionally inactive blocks.
+
+    Processing:
+        1. Filters out non-finite (np.nan) values representing inactive architectural blocks.
+        2. Discovers all unique category values across the entire evolutionary run and sorts them.
+        3. Builds a bijective mapping dictionary {category_value: category_index}.
+        4. Allocates a (num_generations, num_categories) count matrix.
+        5. Computes generation-wise frequency histograms using np.unique(..., return_counts=True).
+
+    Output:
+        Tuple[np.ndarray, dict, list]:
+            - counts (np.ndarray): Matrix of shape (num_generations, num_categories) with occurrence counts.
+            - categories (dict): Mapping from unique value to column index.
+            - unique_values (list): Sorted list of all unique values observed.
+
+    Subsequent Stage:
+        - In plot.py: Passed directly to plot_stacked_bar() to normalize frequencies into
+          proportions and render generational stacked bar charts.
+    """
     if all_generations_data.size == 0:
         return np.array([]), {}, []
     num_generations, _ = all_generations_data.shape
@@ -41,6 +66,35 @@ def plot_stacked_bar(counts, categories, unique_values, title, save_path,
                      xlabel="Generation", ylabel="Proportion",
                      fig_size=(8, 4), colormap_name="viridis",
                      value_map=None, show_legend=True):
+    """
+    Renders and exports a normalized stacked bar plot showing evolutionary gene proportions over generations.
+
+    Input:
+        counts (np.ndarray): Matrix of shape (num_generations, num_categories) of occurrences.
+        categories (dict): Mapping from unique category value to integer index.
+        unique_values (list): Sorted unique category values.
+        title (str): Chart title string.
+        save_path (str): Destination file path for saving PNG figure.
+        xlabel (str, optional): Label for X-axis (default: "Generation").
+        ylabel (str, optional): Label for Y-axis (default: "Proportion").
+        fig_size (tuple, optional): Dimensions of matplotlib figure (default: (8, 4)).
+        colormap_name (str, optional): Matplotlib colormap name (default: "viridis").
+        value_map (dict/list, optional): Mapping translating internal gene indices to human-readable strings.
+        show_legend (bool, optional): Whether to display a legend (default: True).
+
+    Processing:
+        1. Computes per-generation proportions P = counts / row_sum, replacing NaNs with 0.
+        2. Resolves human-readable labels for each category via value_map.
+        3. Successively draws bar segments across generations using bottom offset accumulation.
+        4. Formats axes, ticks, title, and external legend.
+        5. Saves high-resolution figure to save_path and releases memory via plt.close(fig).
+
+    Output:
+        None: Exports figure to PNG on disk.
+
+    Subsequent Stage:
+        - Rendered in GUI dashboard (Plots tab) or reviewed by researcher to monitor genetic convergence.
+    """
     if counts.size == 0 or not categories:
         print(f"Skipping plot '{title}' due to no data.")
         return
@@ -90,6 +144,21 @@ def plot_stacked_bar(counts, categories, unique_values, title, save_path,
 
 
 def load_config(config_path):
+    """
+    Loads JSON run configuration from file.
+
+    Input:
+        config_path (str): Filepath to the run configuration JSON.
+
+    Processing:
+        - Reads and parses the JSON file using standard json.load().
+
+    Output:
+        dict: Parsed configuration dictionary.
+
+    Subsequent Stage:
+        - Passed to get_gene_indices() and generate_plots() to extract stream options and bound dimensions.
+    """
     with open(config_path, 'r') as f: return json.load(f)
 
 
@@ -101,7 +170,25 @@ def load_config(config_path):
 
 
 def get_gene_indices(config, num_classes):
-    """Builds a map of gene indices for the unified chromosome."""
+    """
+    Builds a structural index dictionary locating each gene section within the chromosome.
+
+    Input:
+        config (dict): Run configuration dictionary containing network_structure and GA settings.
+        num_classes (int): Number of target classification categories.
+
+    Processing:
+        1. Reads block bound lengths for conv, post-conv, lstm, mlp, and network params.
+        2. Assigns 0-indexed integer offsets for preprocessing genes (window size, overlap, loss, gamma).
+        3. Computes stream block start offsets and block step sizes for 1D-CNN, 2D-CNN, LSTM, and MLP heads.
+        4. Encapsulates all offset dictionaries into a unified indices lookup table.
+
+    Output:
+        dict: Hierarchical dictionary of sub-part indices and block lengths.
+
+    Subsequent Stage:
+        - In plot.py: Passed into generate_plots() to extract specific gene columns from individuals.
+    """
     indices = {}
     ns = config['network_structure']
     active_streams = config['ga']['ACTIVE_STREAMS']
@@ -156,6 +243,27 @@ def get_gene_indices(config, num_classes):
     return indices
 
 def plot_categorical(gene_data, title_prefix, save_dir, value_map=None, is_active_data=None):
+    """
+    Plots generational distribution of a categorical hyperparameter (e.g. activation, padding).
+
+    Input:
+        gene_data (np.ndarray): 2D array (num_generations, pop_size) of categorical gene indices.
+        title_prefix (str): Prefix used for title and exported filename.
+        save_dir (str): Directory where the PNG plot will be saved.
+        value_map (dict/list, optional): Mapping translating integer indices to human-readable names.
+        is_active_data (np.ndarray, optional): Boolean mask indicating whether the parent block is active.
+
+    Processing:
+        1. If is_active_data is supplied, sets inactive individuals' gene entries to np.nan.
+        2. Computes occurrence frequencies across generations via compute_counts_and_categories().
+        3. Formats save path and invokes plot_stacked_bar() to generate and save chart.
+
+    Output:
+        None: Saves PNG stacked bar chart to save_dir.
+
+    Subsequent Stage:
+        - Saved to results/<run_id>/figures/ for visual architecture search diagnostics.
+    """
     if is_active_data is not None:
         gene_data[is_active_data == 0] = np.nan
     counts, categories, unique_values = compute_counts_and_categories(gene_data)
@@ -163,6 +271,29 @@ def plot_categorical(gene_data, title_prefix, save_dir, value_map=None, is_activ
     plot_stacked_bar(counts, categories, unique_values, title_prefix, save_path, value_map=value_map)
 
 def plot_continuous(gene_data, title_prefix, save_dir, n_bins=5, is_active_data=None):
+    """
+    Discretizes a continuous hyperparameter into bins and plots its generational distribution.
+
+    Input:
+        gene_data (np.ndarray): 2D array (num_generations, pop_size) of continuous gene values.
+        title_prefix (str): Prefix used for title and output PNG filename.
+        save_dir (str): Directory where the plot will be saved.
+        n_bins (int, optional): Number of discrete bins to divide continuous range into (default: 5).
+        is_active_data (np.ndarray, optional): Boolean mask indicating if parent block is active.
+
+    Processing:
+        1. Masks out values corresponding to inactive blocks as np.nan.
+        2. Finds min and max values across non-nan entries.
+        3. Constructs n_bins uniform bins and discretizes values using np.digitize.
+        4. Creates human-readable bin range labels (e.g. '[0.001, 0.005]').
+        5. Computes bin counts and renders stacked bar plot via plot_stacked_bar().
+
+    Output:
+        None: Saves discretized continuous parameter PNG chart to save_dir.
+
+    Subsequent Stage:
+        - Used to observe evolutionary convergence/drift in continuous variables (learning rate, dropout, L1).
+    """
     if is_active_data is not None:
         gene_data[is_active_data == 0] = np.nan
     gene_data_flat_no_nan = gene_data.flatten()[~np.isnan(gene_data.flatten())]
@@ -181,6 +312,28 @@ def plot_continuous(gene_data, title_prefix, save_dir, n_bins=5, is_active_data=
     plot_stacked_bar(counts, categories, unique_values, title_prefix, save_path, value_map=bin_labels)
 
 def plot_multiple_booleans(list_of_gene_data, labels, title_prefix, save_dir):
+    """
+    Plots side-by-side bar charts comparing activation proportions of multiple binary toggles.
+
+    Input:
+        list_of_gene_data (List[np.ndarray]): List of 2D arrays (num_generations, pop_size)
+        representing binary toggles (e.g. [is_active, use_bn, use_pool]).
+        labels (List[str]): Legend names for each toggle.
+        title_prefix (str): Title and output filename prefix.
+        save_dir (str): Directory where the PNG plot will be saved.
+
+    Processing:
+        1. Stacks gene arrays into a 3D tensor of shape (num_generations, pop_size, num_booleans).
+        2. Computes the active population fraction per generation: sum(active) / pop_size.
+        3. Plots side-by-side grouped bars for each generation with appropriate offset shifts.
+        4. Saves the rendered figure to save_dir.
+
+    Output:
+        None: Saves grouped binary toggle PNG chart to save_dir.
+
+    Subsequent Stage:
+        - Used to evaluate architectural ablation decisions (batch norm adoption, pooling selection).
+    """
     data = np.stack(list_of_gene_data, axis=-1)
     num_generations, pop_size, num_booleans = data.shape
     if pop_size == 0:
@@ -216,6 +369,34 @@ def plot_multiple_booleans(list_of_gene_data, labels, title_prefix, save_dir):
 
 
 def generate_plots(all_pops, config, idx, figures_dir, active_streams, num_classes):
+    """
+    Orchestrates generation of all evolutionary distribution charts across generations.
+
+    Input:
+        all_pops (List[list]): Ordered list of populations across generations from load_individual_generations().
+        config (dict): Run configuration dictionary.
+        idx (dict): Structural index mapping built by get_gene_indices().
+        figures_dir (str): Output folder path for saving generated PNG figures.
+        active_streams (dict): Boolean dictionary indicating which neural streams are enabled (cnn_1d, cnn_2d, lstm).
+        num_classes (int): Number of target classification categories.
+
+    Processing:
+        1. Validates population availability and counts generations and population size.
+        2. Defines closure get_gene_data(part_index, gene_sub_index) to extract 2D arrays for each gene.
+        3. Generates data-preprocessing and training plots (window size, overlap ratio, loss function, gamma, batch size).
+        4. For active 1D-CNN stream: generates block-level toggle, filter count, kernel size, activation, padding,
+           stride, pooling type, and post-conv dropout plots.
+        5. For active 2D-CNN stream: generates corresponding STFT 2D-convolutional hyperparameter plots.
+        6. For active LSTM stream: generates LSTM unit count, activation, recurrent dropout, and layer dropout plots.
+        7. For shared MLP head: generates dense unit count, activation, dropout, L1 penalty, and learning rate plots.
+
+    Output:
+        None: Emits PNG image files for every searchable hyperparameter into figures_dir.
+
+    Subsequent Stage:
+        - Files are written to disk under results/<run_id>/figures/, where they are monitored by
+          PlottingEventHandler in the GUI and displayed to the user.
+    """
     ns = config['network_structure']; mappings = config['mappings']
     num_generations = len(all_pops)
     if num_generations == 0 or not all_pops[0]:
@@ -224,6 +405,23 @@ def generate_plots(all_pops, config, idx, figures_dir, active_streams, num_class
     pop_size = len(all_pops[0])
 
     def get_gene_data(part_index, gene_sub_index):
+        """
+        Extracts a (num_generations, pop_size) matrix of values for a specific gene coordinate.
+
+        Input:
+            part_index (int): Chromosome segment index (0=data, 1=hp1d, 2=hp2d, 3=lstm, 4=mlp, -1=batch).
+            gene_sub_index (int): Position of the target gene within the segment.
+
+        Processing:
+            - Loops over all generations and individuals, indexing into chromosome parts.
+            - Fills non-existent or inactive indices with np.nan.
+
+        Output:
+            np.ndarray: 2D array of shape (num_generations, pop_size) containing gene values.
+
+        Subsequent Stage:
+            - Passed into plot_categorical(), plot_continuous(), or plot_multiple_booleans().
+        """
         data = np.full((num_generations, pop_size), np.nan)
         for gen_idx, gen_pop in enumerate(all_pops):
             for ind_idx, individual in enumerate(gen_pop):
@@ -305,6 +503,25 @@ def generate_plots(all_pops, config, idx, figures_dir, active_streams, num_class
 
 
 def main(run_id):
+    """
+    Command-line and automated execution handler for generating evolutionary trajectory plots.
+
+    Input:
+        run_id (str): Run folder identifier located under the 'results/' directory.
+
+    Processing:
+        1. Confirms the target run directory and loads config.json.
+        2. Discovers and deserializes all checkpoint generation files using load_individual_generations().
+        3. Dynamically infers the number of classes from chromosomes via get_num_classes_from_generations().
+        4. Calculates chromosome structure gene offsets using get_gene_indices().
+        5. Calls generate_plots() to create and save all visualization artifacts.
+
+    Output:
+        None: Populates results/<run_id>/figures/ with PNG plots.
+
+    Subsequent Stage:
+        - Plots are consumed by ConfiguratorApp GUI or published in research papers.
+    """
     base_dir = "results"
     run_dir = os.path.join(base_dir, run_id)
     if not os.path.isdir(run_dir):
